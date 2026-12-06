@@ -395,9 +395,8 @@ per-process in each service's environment.
 
 In production, put [PgBouncer](https://www.pgbouncer.org/) in front of
 Postgres and point both processes at it instead of the database directly.
-When PgBouncer runs in transaction pooling mode, append `pgbouncer=true`
-to `DATABASE_URL` so Prisma disables features that don't work with
-statement-level pooling (see the commented example in `.env.example`).
+The PostgreSQL adapter uses unnamed statements by default, so it works
+with PgBouncer's transaction pooling mode.
 
 ## Images and videos
 
