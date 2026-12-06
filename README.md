@@ -2,7 +2,7 @@
 
 AGPL-3.0 self-hosted social-media manager with a Next.js dashboard, Fastify API, and MCP server.
 
-**Live demo: https://charles2ke.github.io/social/** — a static export of the
+**Live demo: https://charles2ke.github.io/Social/** — a static export of the
 dashboard published automatically from `main` (see "Deploying the demo to
 GitHub Pages"). It is UI-only: there is no API or database behind it, so
 publishing does nothing.
@@ -528,7 +528,13 @@ The screenshots at the top of this README come from the same suite:
 `.github/workflows/pages.yml` builds `apps/web` as a static export and
 publishes it to GitHub Pages on every push to `main` (and on demand via
 *Run workflow*). Enable it once per fork under **Settings → Pages → Build
-and deployment → Source: GitHub Actions**.
+and deployment → Source: GitHub Actions**, then run the workflow once.
+
+With Source left on "Deploy from a branch", GitHub also renders this README
+with Jekyll and publishes it to the same address, so the site shows the
+README instead of the dashboard. The workflow republishes the demo each time
+that build finishes and flags the run with a warning, but only switching
+Source to GitHub Actions stops the README build.
 
 The export is opt-in: `apps/web/next.config.mjs` only sets Next.js'
 `output: "export"` when `NEXT_STATIC_EXPORT=true`, and prefixes assets with
@@ -537,7 +543,7 @@ The export is opt-in: `apps/web/next.config.mjs` only sets Next.js'
 reproduce the published site locally:
 
 ```bash
-NEXT_STATIC_EXPORT=true NEXT_BASE_PATH=/social corepack pnpm --filter @social/web run build
+NEXT_STATIC_EXPORT=true NEXT_BASE_PATH=/Social corepack pnpm --filter @social/web run build
 ```
 
 The result lands in `apps/web/out`. Because Pages serves static files only,
@@ -549,6 +555,7 @@ self-host it for a working install.
 | Symptom | Fix |
 | --- | --- |
 | `typecheck` fails in `packages/db` with missing `@prisma/client` exports | Run `corepack pnpm db:generate` first |
+| The GitHub Pages site shows this README instead of the dashboard | Set **Settings → Pages → Build and deployment → Source** to **GitHub Actions**, then run the *Pages* workflow (see "Deploying the demo to GitHub Pages") |
 | `pnpm test` fails to connect to Postgres | Start it with `docker compose up -d postgres` — `apps/api` and `packages/db` tests use a real database |
 | `pnpm e2e` fails because the browser executable doesn't exist | Install it with `corepack pnpm --filter @social/web exec playwright install --with-deps chromium` |
 | API exits at startup complaining about `ADMIN_TOKEN` | Set `ADMIN_TOKEN` (at least 32 characters: `openssl rand -hex 32`), or keep `MOCK_MODE=true` for the demo |
