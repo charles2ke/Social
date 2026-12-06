@@ -17,7 +17,7 @@
     "generate": "prisma generate",
     "migrate": "node ../../scripts/with-env.mjs prisma migrate deploy",
     "migrate:dev": "node ../../scripts/with-env.mjs prisma migrate dev",
-    "grant:worker": "node ../../scripts/with-env.mjs prisma db execute --schema prisma/schema.prisma --file prisma/migrations/20261001000000_social_worker_grants/migration.sql",
+    "grant:worker": "node ../../scripts/with-env.mjs prisma db execute --file prisma/migrations/20261001000000_social_worker_grants/migration.sql",
     "studio": "node ../../scripts/with-env.mjs prisma studio",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
