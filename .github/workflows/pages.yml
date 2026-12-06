@@ -4,13 +4,22 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  # While Settings → Pages → Source is "Deploy from a branch", GitHub's own
+  # pages-build-deployment also publishes README.md (rendered by Jekyll) to
+  # the same site, replacing the demo. Republish the demo after it. With
+  # Source: GitHub Actions that build never runs, so this never fires.
+  workflow_run:
+    workflows: [pages-build-deployment]
+    types: [completed]
 
 permissions:
   contents: read
 
+# Queue runs instead of cancelling them: a deployment cut short would leave
+# the README published until the next run.
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -19,6 +28,10 @@ jobs:
       contents: read
       pages: read
     steps:
+      - name: Warn that GitHub also publishes the README
+        if: github.event_name == 'workflow_run'
+        run: |
+          echo '::warning title=Pages source::GitHub publishes README.md to this site because Settings → Pages → Source is "Deploy from a branch"; this run republishes the demo over it. Set Source to "GitHub Actions" to publish only the demo.'
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
       - uses: actions/setup-node@v7
