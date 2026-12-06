@@ -24,7 +24,8 @@
     "build": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@prisma/client": "^5.20.0"
+    "@prisma/adapter-pg": "^7.10.1",
+    "@prisma/client": "^7.10.1"
   },
   "devDependencies": {
     "@types/node": "^26.4.0",

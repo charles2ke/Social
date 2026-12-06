@@ -84,6 +84,6 @@ scheduler's claim-loop needs (see `claimDuePosts` in
   `FOR UPDATE SKIP LOCKED` concurrency test cannot be emulated on SQLite).
   CI provisions Postgres via a GitHub Actions service container — no
   hand-provisioned database is required to run the test suite.
-- Production deployments should run behind PgBouncer in transaction mode
-  and append `pgbouncer=true` to `DATABASE_URL`; see `README.md`
+- Production deployments should run behind PgBouncer in transaction mode;
+  see `README.md`
   "Connection pooling".
