@@ -4,6 +4,31 @@ import { adminToken, apiOrigin } from "./servers";
 
 test.use({ signedIn: false });
 
+test("keeps theme colors and shared button styles after CSS compilation", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.goto("/");
+  const signIn = page.getByRole("button", { name: "Sign in", exact: true });
+  await expect(signIn).toBeDisabled();
+  await expect(signIn).toHaveCSS("display", "inline-flex");
+  await expect(signIn).toHaveCSS("padding-left", "16px");
+  await expect(signIn).toHaveCSS("cursor", "not-allowed");
+  await expect(signIn).toHaveCSS("opacity", "0.6");
+  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(248, 250, 252)");
+  await expect(signIn).toHaveCSS("background-color", "rgb(14, 165, 233)");
+  await snap(page, "theme-light");
+
+  await page.getByRole("button", { name: "Dark theme", exact: true }).click();
+  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(12, 17, 30)");
+  await expect(signIn).toHaveCSS("background-color", "rgb(56, 189, 248)");
+  await snap(page, "theme-dark");
+
+  await page.getByRole("button", { name: "Light theme", exact: true }).click();
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(248, 250, 252)");
+  await page.getByRole("button", { name: "System theme", exact: true }).click();
+  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(12, 17, 30)");
+});
+
 test("signs in with the admin token, keeps only a session in the browser, and signs out", async ({ page, request }) => {
   const response = await page.goto("/");
   expect(response?.headers()["content-security-policy"]).toContain("frame-ancestors 'none'");
