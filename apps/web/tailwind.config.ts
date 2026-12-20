@@ -1,4 +1,4 @@
-import type { Config } from "tailwindcss";
+import type { Config } from "tailwindcss" with { "resolution-mode": "import" };
 
 export default {
   content: ["./app/**/*.{ts,tsx}"],
