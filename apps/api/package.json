@@ -13,10 +13,10 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@fastify/rate-limit": "11.3.0",
+    "@fastify/rate-limit": "11.3.1",
     "@social/core": "workspace:*",
     "@social/db": "workspace:*",
-    "fastify": "5.12.8"
+    "fastify": "5.12.10"
   },
   "devDependencies": {
     "tsx": "4.23.16",
