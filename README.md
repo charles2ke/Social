@@ -462,6 +462,9 @@ failed post with `POST /schedule` gives it a fresh set of attempts.
 
 Errors stored on a post or an attempt are passed through `redactSecrets`, so
 tokens never reach the database or the API response.
+Outbound provider requests using the default fetch implementation time out
+after two minutes, including response-body reads. A timed-out publish may
+still have succeeded at the provider; check its status before retrying.
 
 ## MCP
 
@@ -522,6 +525,25 @@ The screenshots at the top of this README come from the same suite:
 `docs/screenshots/*.png`. It starts its own servers on the default ports
 3000 and 3001, so the Setup page shows the usual URLs.
 
+### Production readiness status
+
+This project is not yet certified enterprise-ready. The following tracks the
+remaining work; a deployment must still follow [`SECURITY.md`](SECURITY.md).
+
+| Area | Status |
+| --- | --- |
+| Dependencies | Direct dependencies are pinned and the lockfile is checked in. Prisma 8 and TypeScript 7 upgrades still require migration and compatibility testing. |
+| Vulnerabilities | CI audits all dependencies at high severity and above. Audit results change over time; review Dependabot alerts as well. |
+| Updates and CI | Dependabot watches npm, Actions and Docker; CI runs lint, typecheck, tests, builds and Playwright on pushes and PRs. Action and container tags are not digest-pinned. |
+| Tests | Core, API and database tests and Playwright cover main flows. Coverage thresholds are not configured. Four documentation screenshot cases are deliberately skipped unless `DOCS_SCREENSHOTS=1`. |
+| Secrets | Runtime secrets are supplied through environment variables; a full Git history scan and repository secret-scanning settings must be verified by an administrator. Rotate any exposed credentials. |
+| Security | Authentication, validation and security headers are implemented; review repository code-scanning and secret-scanning settings and alerts before deployment. An independent security assessment remains outstanding. |
+| Observability | Health and readiness endpoints and redacted error logs exist; centralized metrics, error tracking and worker health monitoring remain to be configured. |
+| Environments | Configuration and production precautions are documented in `.env.example` and `SECURITY.md`. Separate development, staging and production infrastructure and secret stores remain deployment responsibilities. |
+| Documentation | Setup, architecture, deployment, contribution, security and license guidance is present. |
+| Releases | Frozen-lockfile builds are supported, but a versioned release process, changelog, image digests and reproducible-build verification are still needed. |
+| Reliability | Retries, graceful API shutdown and provider request timeouts exist. Worker shutdown deadlines and load testing remain outstanding. |
+
 ### Deploying the demo to GitHub Pages
 
 `.github/workflows/pages.yml` builds `apps/web` as a static export and
@@ -569,9 +591,8 @@ self-host it for a working install.
 
 ## Contributing, security and license
 
-Issues and pull requests are welcome. Before opening one, run
-`corepack pnpm lint`, `typecheck`, `test` and `build`, and keep changes
-focused. Architectural decisions are recorded in [`docs/adr`](docs/adr).
+Issues and pull requests are welcome; see [`CONTRIBUTING.md`](CONTRIBUTING.md)
+for local checks. Architectural decisions are recorded in [`docs/adr`](docs/adr).
 
 Report vulnerabilities privately as described in
 [`SECURITY.md`](SECURITY.md) — never in a public issue. Never commit real
