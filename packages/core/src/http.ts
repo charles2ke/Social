@@ -3,7 +3,11 @@ import type { PlatformId } from "./types.js";
 /** Injectable so adapters can be unit-tested without real network access. */
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
-export const defaultFetch: FetchLike = (input, init) => fetch(input, init);
+export const defaultFetch: FetchLike = (input, init) => {
+  const timeout = AbortSignal.timeout(120_000);
+  const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+  return fetch(input, { ...init, signal });
+};
 
 const SECRET_KEYS = [
   "access_token", "accessToken", "refresh_token", "refreshToken", "id_token", "idToken",
