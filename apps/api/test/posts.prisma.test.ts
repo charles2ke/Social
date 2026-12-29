@@ -19,6 +19,49 @@ beforeEach(async () => {
 const published = async (platform: PlatformId) => ({ platformPostId: `${platform}-1`, publishedAt: new Date() });
 
 describe("Postgres post repository", () => {
+  it("checks current selected targets after waiting for a concurrent edit", async () => {
+    const row = await prisma.post.create({
+      data: {
+        content: "hello", status: "FAILED", platforms: ["LINKEDIN"], lastError: "timeout",
+        attempts: { create: { platform: "LINKEDIN", status: "SUCCESS", externalPostId: "confirmed" } },
+      },
+    });
+    let release = () => {};
+    let ready: (pid: number) => void = () => {};
+    const locked = new Promise<number>((resolve) => { ready = resolve; });
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const edit = prisma.$transaction(async (tx) => {
+      const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+      await tx.post.update({ where: { id: row.id }, data: { platforms: ["LINKEDIN", "FACEBOOK"] } });
+      ready(pid);
+      await hold;
+    });
+    const pid = await locked;
+    const finalization = posts.finalize(row.id);
+    try {
+      const deadline = Date.now() + 3000;
+      let blocked = false;
+      while (Date.now() < deadline) {
+        const rows = await prisma.$queryRaw<{ blocked: boolean }[]>`
+          SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))) AS blocked
+        `;
+        if (rows[0].blocked) {
+          blocked = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(blocked).toBe(true);
+    } finally {
+      release();
+      await edit;
+    }
+    expect(await finalization).toMatchObject({ finalized: false, post: { status: "failed", platforms: ["linkedin", "facebook"] } });
+    await posts.update(row.id, { platforms: ["linkedin"] });
+    expect(await posts.finalize(row.id)).toMatchObject({ finalized: true, post: { status: "published" } });
+    expect(await prisma.post.findUniqueOrThrow({ where: { id: row.id } })).toMatchObject({ status: "PUBLISHED", lastError: null });
+  });
+
   it.each(["update", "schedule", "publish-platforms", "publish-override"] as const)(
     "validates the committed state after waiting for a concurrent %s edit",
     async (operation) => {

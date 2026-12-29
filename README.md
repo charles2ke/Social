@@ -319,6 +319,7 @@ response bodies are JSON.
 | `POST /schedule` | Queue a post for the worker |
 | `GET /posts`, `GET /posts/:id` | List posts (newest first) and inspect one with its per-platform attempts |
 | `POST /posts/:id/publish` | Publish a saved post now, optionally applying `{ text, media, platforms, platformOverrides }` first; returns `{ post, results }` |
+| `POST /posts/:id/finalize` | Mark a post published only when all current targets have succeeded, without provider requests |
 | `POST /posts/:id/reconcile/:platform` | Record a verified outcome for an unconfirmed attempt, or explicitly authorize a resend |
 | `POST /posts/:id/cancel` | Cancel a draft, scheduled or failed post |
 | `GET /analytics/:platform/:postId` | Metrics for a published post |
@@ -435,6 +436,7 @@ says so.
 | `GET /posts?status=scheduled` | List posts, optionally filtered by status |
 | `GET /posts/:id` | A post with its per-platform publish attempts and last error |
 | `POST /posts/:id/publish` | Publish a draft, scheduled or failed post now instead of waiting (409 once it is publishing, published or cancelled) |
+| `POST /posts/:id/finalize` | Atomically mark a draft, scheduled or failed post published if all current targets have succeeded; otherwise 409 |
 | `POST /posts/:id/cancel` | Cancel a post that the worker has not claimed yet (409 once it is publishing or published) |
 
 Run the worker with `corepack pnpm --filter @social/api run start:worker`
@@ -480,7 +482,10 @@ automatically resent. To recover:
 3. Reconciliation only records the decision; it does not itself publish or
    change the post's status. A scheduled post may be picked up by the worker
    immediately; a failed post can be retried or scheduled again. A retry
-   skips confirmed successes.
+   skips confirmed successes. If every selected target succeeded, the dashboard's
+   **Finalize** action (or `POST /posts/:id/finalize`) marks it published without
+   sending to providers. The server checks the current targets atomically and
+   returns 409 with the current post if they no longer all qualify.
 
 The action returns 409 if the post is being published, the attempt is no
 longer pending, or the token no longer identifies that attempt. Re-read the

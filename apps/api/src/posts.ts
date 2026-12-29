@@ -44,6 +44,8 @@ export type PublishNowResult =
   /** The post's status did not allow publishing; it is returned unchanged. */
   | { claimed: false; post: StoredPost };
 
+export type FinalizeResult = { finalized: boolean; post: StoredPost };
+
 export type ReconciliationInput =
   | { outcome: "published"; externalPostId: string; expectedAttempt: string }
   | { outcome: "resend"; expectedAttempt: string };
@@ -67,6 +69,8 @@ export interface PostRepository {
   cancel(id: string): Promise<StoredPost | undefined>;
   /** Resolves a pending publish attempt only when its reconciliation token is current. */
   reconcile(id: string, platform: PlatformId, input: ReconciliationInput): Promise<ReconciliationResult>;
+  /** Atomically finalizes only if every currently selected platform has succeeded. Never sends to providers. */
+  finalize(id: string): Promise<FinalizeResult | undefined>;
   /**
    * Publishes a draft, scheduled or failed post right away, applying `changes`
    * in the same transition. Platforms that already succeeded are skipped, so
@@ -87,6 +91,10 @@ const cancellable = new Set<PostStatus>(["draft", "scheduled", "failed"]);
 /** Editing is refused once the worker owns the post or it reached a terminal state. */
 const editable = new Set<PostStatus>(["draft", "scheduled", "failed"]);
 export const isEditable = (status: PostStatus) => editable.has(status);
+
+const canFinalize = (post: StoredPost) =>
+  schedulable.has(post.status) && post.platforms.length > 0 &&
+  post.platforms.every((platform) => post.attempts?.some((attempt) => attempt.platform === platform && attempt.status === "success"));
 
 export const draftOf = (post: StoredPost): PostDraft => ({
   id: post.id,
@@ -169,6 +177,15 @@ export function createMemoryPostRepository(): PostRepository {
       if (!post) return undefined;
       if (!cancellable.has(post.status)) return post;
       return put({ ...post, status: "cancelled" });
+    },
+    async finalize(id) {
+      const post = posts.get(id);
+      if (!post) return undefined;
+      if (!canFinalize(post)) return { finalized: false, post };
+      const finalized: StoredPost = { ...post, status: "published" };
+      delete finalized.lastError;
+      delete finalized.nextAttemptAt;
+      return { finalized: true, post: put(finalized) };
     },
     async publishNow(id, publisher, changes) {
       const post = posts.get(id);
@@ -376,6 +393,19 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
       });
       const row = await find(id);
       return row ? toPost(row) : undefined;
+    },
+    async finalize(id) {
+      return withLockedPost(id, async (tx, row) => {
+        if (!row) return undefined;
+        const post = toPost(row);
+        if (!canFinalize(post)) return { finalized: false, post };
+        const updated = await tx.post.update({
+          where: { id },
+          data: { status: "PUBLISHED", lastError: null, nextAttemptAt: null, claimExpiresAt: null, claimToken: null },
+          include: { attempts: true },
+        });
+        return { finalized: true, post: toPost(updated) };
+      });
     },
     async publishNow(id, publisher, changes) {
       // The claim is the same lease the worker uses, so the worker can neither

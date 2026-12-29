@@ -213,7 +213,7 @@ test("finalizes a reconciled failed post without resending confirmed platforms",
   const published = { ...reconciled, status: "published", lastError: undefined };
   let finalized = false;
   await page.route(`${apiOrigin}/posts`, (route) => route.fulfill({ json: [finalized ? published : reconciled] }));
-  await page.route(`${apiOrigin}/posts/${id}/publish`, (route) => {
+  await page.route(`${apiOrigin}/posts/${id}/finalize`, (route) => {
     finalized = true;
     return route.fulfill({ json: { post: published, results: [] } });
   });
@@ -248,6 +248,58 @@ test("does not finalize while any selected platform is unconfirmed", async ({ pa
   await expect(pending.getByRole("button", { name: "Finalize" })).toHaveCount(0);
   const empty = page.getByRole("article").filter({ hasText: "Empty platforms" });
   await expect(empty.getByRole("button", { name: "Publish now" })).toBeDisabled();
+});
+
+test("reports a stale finalization without retrying publication", async ({ page }) => {
+  const post = {
+    id: "stale-finalize", text: "Stale finalization", media: [], platforms: ["linkedin"],
+    status: "failed", createdAt: new Date().toISOString(), attempts: [{ platform: "linkedin", status: "success" }],
+  };
+  const current = { ...post, platforms: ["linkedin", "facebook"] };
+  let finalizationRequested = false;
+  let publishRequested = false;
+  await page.route(`${apiOrigin}/posts`, (route) => route.fulfill({ json: [finalizationRequested ? current : post] }));
+  await page.route(`${apiOrigin}/posts/${post.id}/publish`, (route) => {
+    publishRequested = true;
+    return route.fulfill({ status: 500, json: {} });
+  });
+  await page.route(`${apiOrigin}/posts/${post.id}/finalize`, (route) => {
+    finalizationRequested = true;
+    return route.fulfill({ status: 409, json: { error: "Post cannot be finalized", post: current } });
+  });
+  await page.goto("/posts");
+  const card = page.getByRole("article").filter({ hasText: post.text });
+  await card.getByRole("button", { name: "Finalize" }).click();
+  await expect(page.getByRole("status")).toContainText("Post cannot be finalized");
+  await expect(card).toContainText("Facebook");
+  expect(finalizationRequested).toBe(true);
+  expect(publishRequested).toBe(false);
+});
+
+test("shows reconciliation warnings only for selected pending outcomes after publishing stops", async ({ page }) => {
+  const createdAt = new Date().toISOString();
+  const pendingAttempt = { platform: "linkedin", status: "pending", reconciliationToken: "attempt-token" };
+  let publishing = true;
+  await page.route(`${apiOrigin}/posts`, (route) => route.fulfill({ json: [
+    { id: "in-flight", text: "In-flight post", media: [], platforms: ["linkedin"], status: publishing ? "publishing" : "failed", createdAt, attempts: [pendingAttempt] },
+    { id: "removed-target", text: "Removed target", media: [], platforms: ["instagram"], status: "failed", createdAt, attempts: [pendingAttempt] },
+    { id: "empty-targets", text: "Empty targets", media: [], platforms: [], status: "draft", createdAt, attempts: [pendingAttempt] },
+    { id: "no-attempts", text: "No attempts", media: [], platforms: ["linkedin"], status: "failed", createdAt },
+    { id: "selected-target", text: "Selected target", media: [], platforms: ["instagram"], status: "failed", createdAt, attempts: [pendingAttempt, { platform: "instagram", status: "pending" }] },
+  ] }));
+  await page.goto("/posts");
+  const card = (text: string) => page.getByRole("article").filter({ hasText: text });
+  const guide = (text: string) => card(text).getByRole("link", { name: "reconciliation guide" });
+  await expect(page.getByRole("article")).toHaveCount(5);
+  await expect(guide("In-flight post")).toHaveCount(0);
+  await expect(guide("Removed target")).toHaveCount(0);
+  await expect(guide("Empty targets")).toHaveCount(0);
+  await expect(guide("No attempts")).toHaveCount(0);
+  await expect(guide("Selected target")).toBeVisible();
+
+  publishing = false;
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await expect(guide("In-flight post")).toBeVisible();
 });
 
 test("schedules a post, warns that memory mode never publishes it, and cancels it", async ({ page }) => {

@@ -362,6 +362,14 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (!published.claimed) return reply.code(409).send({ error: `Post is already ${published.post.status}`, post: published.post });
     return { post: published.post, results: published.results };
   });
+  /** Finalizes confirmed targets without making any provider requests. */
+  app.post<{ Params: { id: string } }>("/posts/:id/finalize", async (request, reply) => {
+    if (!isPostId(request.params.id)) return reply.code(400).send({ error: "Invalid post id" });
+    const result = await posts.finalize(request.params.id);
+    if (!result) return reply.code(404).send({ error: "Post not found" });
+    if (!result.finalized) return reply.code(409).send({ error: "Post cannot be finalized: its status or selected platform outcomes have changed", post: result.post });
+    return { post: result.post, results: [] };
+  });
   /** Cancelling is a no-op once the worker has claimed the post — its platform calls are already in flight. */
   app.post<{ Params: { id: string } }>("/posts/:id/cancel", async (request, reply) => {
     if (!isPostId(request.params.id)) return reply.code(400).send({ error: "Invalid post id" });

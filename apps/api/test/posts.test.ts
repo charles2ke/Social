@@ -17,6 +17,17 @@ describe("publish outcome classification", () => {
 });
 
 describe("post repository", () => {
+  it("refuses finalization for empty, failed, or terminal posts", async () => {
+    const posts = createMemoryPostRepository();
+    const empty = await posts.create({ text: "empty" });
+    expect(await posts.finalize(empty.id)).toMatchObject({ finalized: false, post: { status: "draft" } });
+    const draft = await posts.create({ text: "hello", platforms: ["linkedin"] });
+    await posts.publishNow(draft.id, { publish: async () => { throw new Error("failed"); } });
+    expect(await posts.finalize(draft.id)).toMatchObject({ finalized: false, post: { status: "failed" } });
+    await posts.cancel(draft.id);
+    expect(await posts.finalize(draft.id)).toMatchObject({ finalized: false, post: { status: "cancelled" } });
+  });
+
   it("validates the current merged post before edits, scheduling and publishing", async () => {
     const posts = createMemoryPostRepository();
     const draft = await posts.create({ text: "hello", platforms: ["linkedin"] });

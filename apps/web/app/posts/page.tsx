@@ -137,7 +137,7 @@ export default function PostsPage() {
       : `Publish this post to ${labels(targets)} now?`;
     if (!window.confirm(message)) return;
     void run(post, async () => {
-      const { post: settled, results } = await callApi<PublishNowResponse>(`/posts/${encodeURIComponent(post.id)}/publish`, { method: "POST" });
+      const { post: settled, results } = await callApi<PublishNowResponse>(`/posts/${encodeURIComponent(post.id)}/${finalize ? "finalize" : "publish"}`, { method: "POST" });
       replace(settled);
       const failed = results.filter((result) => result.status === "failed");
       const unknown = results.filter((result) => result.status === "unknown");
@@ -311,7 +311,7 @@ export default function PostsPage() {
                 ) : (
                   <p className="text-xs text-ink-muted">No platforms picked yet.</p>
                 )}
-                {post.attempts?.some((attempt) => attempt.status === "pending") ? (
+                {post.status !== "publishing" && post.attempts?.some((attempt) => attempt.status === "pending" && post.platforms.includes(attempt.platform)) ? (
                   <p className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-300">
                     <ClockIcon width={16} height={16} className="mt-0.5 shrink-0" />
                     <span>

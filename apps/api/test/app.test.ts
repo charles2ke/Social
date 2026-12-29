@@ -91,6 +91,35 @@ describe("authentication", () => {
 });
 
 describe("reconciling unconfirmed attempts", () => {
+  it("finalizes only current confirmed targets without invoking a publisher", async () => {
+    const repository = createMemoryPostRepository();
+    const accounts = createMemoryAccountRepository();
+    const publish = vi.fn(async () => { throw new DOMException("timed out", "TimeoutError"); });
+    const app = await setup({ posts: repository, accounts, publisher: { ...createPublisher(accounts, { mockMode: true }), publish } });
+    const post = await repository.create({ text: "hello", platforms: ["linkedin"] });
+    const send = (id: string) => app.inject({ method: "POST", url: `/posts/${id}/finalize`, headers: auth });
+    expect((await send("missing-post")).statusCode).toBe(404);
+    expect((await send(post.id)).statusCode).toBe(409);
+    const attempted = await repository.publishNow(post.id, { publish });
+    const token = attempted!.post.attempts![0]!.reconciliationToken!;
+    expect((await send(post.id)).statusCode).toBe(409);
+    await repository.reconcile(post.id, "linkedin", { outcome: "published", expectedAttempt: token, externalPostId: "confirmed" });
+
+    await repository.update(post.id, { platforms: ["linkedin", "facebook"] });
+    const stale = await send(post.id);
+    expect(stale.statusCode).toBe(409);
+    expect(stale.json().post).toMatchObject({ status: "failed", platforms: ["linkedin", "facebook"] });
+    expect(publish).toHaveBeenCalledTimes(1);
+    await repository.update(post.id, { platforms: ["linkedin"] });
+    const finalized = await send(post.id);
+    expect(finalized.statusCode).toBe(200);
+    expect(finalized.json()).toMatchObject({ post: { status: "published" }, results: [] });
+    expect(finalized.json().post).not.toHaveProperty("lastError");
+    expect((await send(post.id)).statusCode).toBe(409);
+    expect(publish).toHaveBeenCalledTimes(1);
+    await app.close();
+  });
+
   it("reports stateless ambiguous timeouts as unknown rather than a definite failure", async () => {
     const accounts = createMemoryAccountRepository();
     const publisher = createPublisher(accounts, { mockMode: true });
