@@ -1,9 +1,20 @@
 import { describe, expect, it, vi } from "vitest";
 import { PrePublishError, type PlatformId } from "@social/core";
 import { createMemoryPostRepository } from "../src/posts.js";
+import { isUnknownPublishError } from "../src/publish-outcome.js";
 
 const media = [{ url: "https://example.com/a.jpg", kind: "image" as const }];
 const published = async (platform: PlatformId) => ({ platformPostId: `${platform}-1`, publishedAt: new Date() });
+
+describe("publish outcome classification", () => {
+  it.each(["TimeoutError", "AbortError"])("classifies a direct %s as unknown", (name) => {
+    expect(isUnknownPublishError(new DOMException("provider send stalled", name))).toBe(true);
+  });
+
+  it("classifies pre-publish timeout markers as retryable failures", () => {
+    expect(isUnknownPublishError(new PrePublishError(new DOMException("credential refresh stalled", "TimeoutError")))).toBe(false);
+  });
+});
 
 describe("post repository", () => {
   it("validates the current merged post before edits, scheduling and publishing", async () => {

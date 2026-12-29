@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import { adapters, redactSecrets, textProblems, type MediaAttachment, type PlatformId, type PlatformOverrides, type PostDraft } from "@social/core";
 import type { Prisma } from "@social/db";
 import { hasOverrides, storedOverrides } from "./overrides.js";
-import { isUnknownPublishError, type PlatformOutcome, type PublishFn } from "./publishing.js";
+import { isUnknownPublishError } from "./publish-outcome.js";
+import type { PlatformOutcome, PublishFn } from "./publishing.js";
 import { stringEnv } from "./env.js";
 
 export type PostStatus = "draft" | "scheduled" | "publishing" | "published" | "failed" | "cancelled";

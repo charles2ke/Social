@@ -1,6 +1,7 @@
 import { redactSecrets, type MediaAttachment, type PlatformId, type PostDraft, type PublishResult } from "@social/core";
 import { publishTargets, recordAttempt, renewClaim, type Post, type PrismaClient } from "@social/db";
 import { hasOverrides, storedOverrides } from "./overrides.js";
+import { isUnknownPublishError } from "./publish-outcome.js";
 
 export type PublishFn = (platform: PlatformId, draft: PostDraft) => Promise<PublishResult>;
 
@@ -9,9 +10,6 @@ export type PlatformOutcome =
   | { platform: PlatformId; status: "published"; platformPostId: string; url?: string }
   | { platform: PlatformId; status: "unknown"; error: string }
   | { platform: PlatformId; status: "failed"; error: string };
-
-export const isUnknownPublishError = (error: unknown): boolean =>
-  error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
 
 export type ClaimedPostOutcome = {
   /** False when the claim was lost mid-publish — the caller must then leave the post alone. */

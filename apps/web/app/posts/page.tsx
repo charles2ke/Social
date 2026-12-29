@@ -8,8 +8,10 @@ import {
   ApiError,
   attemptFor,
   callApi,
+  canFinalize,
   errorMessage,
   isEditable,
+  reconciliationGuideUrl,
   remainingPlatforms,
   type PostStatus,
   type PublishNowResponse,
@@ -19,7 +21,7 @@ import { StatusBadge } from "../components/post-status";
 import { StorageNotice, useStorageMode } from "../components/storage-notice";
 
 type Filter = "all" | PostStatus;
-type Notice = { message: string; tone: "success" | "error" };
+type Notice = { message: string; tone: "success" | "error"; reconciliationLink?: boolean };
 
 const filters: { id: Filter; label: string }[] = [
   { id: "all", label: "All" },
@@ -129,7 +131,11 @@ export default function PostsPage() {
 
   const publish = (post: StoredPost) => {
     const targets = remainingPlatforms(post);
-    if (!window.confirm(`Publish this post to ${labels(targets)} now?`)) return;
+    const finalize = canFinalize(post);
+    const message = finalize
+      ? "Finalize this post as published? Every selected platform is confirmed; no provider request will be sent."
+      : `Publish this post to ${labels(targets)} now?`;
+    if (!window.confirm(message)) return;
     void run(post, async () => {
       const { post: settled, results } = await callApi<PublishNowResponse>(`/posts/${encodeURIComponent(post.id)}/publish`, { method: "POST" });
       replace(settled);
@@ -137,9 +143,15 @@ export default function PostsPage() {
       const unknown = results.filter((result) => result.status === "unknown");
       if (unknown.length) {
         return {
-          message: `Outcome unconfirmed for ${labels(unknown.map((result) => result.platform))} — check the platform before retrying to avoid duplicates.`,
+          message: `Outcome unconfirmed for ${labels(unknown.map((result) => result.platform))} — check the provider and follow the reconciliation workflow before retrying to avoid duplicates.`,
           tone: "error",
+          reconciliationLink: true,
         };
+      }
+      if (results.length === 0) {
+        return settled.status === "published"
+          ? { message: "Post finalized as published.", tone: "success" }
+          : { message: "Post was not finalized. Refresh and check its status.", tone: "error" };
       }
       return failed.length
         ? { message: `Publishing to ${labels(failed.map((result) => result.platform))} failed — see the post for the error.`, tone: "error" }
@@ -198,6 +210,9 @@ export default function PostsPage() {
         {notice ? (
           <p className={`card py-3 text-sm ${notice.tone === "error" ? "border-rose-500/40 text-rose-500" : "border-emerald-500/40 text-emerald-600"}`}>
             {notice.message}
+            {notice.reconciliationLink ? (
+              <>{" "}<a href={reconciliationGuideUrl} className="font-medium text-brand underline">Reconciliation guide</a>.</>
+            ) : null}
           </p>
         ) : null}
       </div>
@@ -236,6 +251,7 @@ export default function PostsPage() {
           {visible.map((post) => {
             const busy = pending === post.id;
             const targets = remainingPlatforms(post);
+            const finalize = canFinalize(post);
             return (
               <article key={post.id} className="card space-y-3 p-5" aria-busy={busy}>
                 <header className="flex flex-wrap items-center gap-2">
@@ -250,11 +266,17 @@ export default function PostsPage() {
                         <button
                           type="button"
                           className="btn-primary px-3 py-1.5 text-xs"
-                          disabled={busy || targets.length === 0}
-                          title={targets.length === 0 ? "Pick platforms in the composer first" : undefined}
+                          disabled={busy || (targets.length === 0 && !finalize)}
+                          title={
+                            targets.length === 0
+                              ? finalize
+                                ? "Every selected platform is confirmed; finalize the saved post"
+                                : "Pick platforms or reconcile pending outcomes before retrying"
+                              : undefined
+                          }
                           onClick={() => publish(post)}
                         >
-                          <SendIcon width={14} height={14} /> {busy ? "Working…" : post.status === "failed" ? "Retry" : "Publish now"}
+                          <SendIcon width={14} height={14} /> {busy ? "Working…" : finalize ? "Finalize" : post.status === "failed" ? "Retry" : "Publish now"}
                         </button>
                         <button type="button" className="btn-ghost px-3 py-1.5 text-xs" disabled={busy} onClick={() => cancel(post)}>
                           <XIcon width={14} height={14} /> {post.status === "draft" ? "Discard" : "Cancel"}
@@ -289,6 +311,16 @@ export default function PostsPage() {
                 ) : (
                   <p className="text-xs text-ink-muted">No platforms picked yet.</p>
                 )}
+                {post.attempts?.some((attempt) => attempt.status === "pending") ? (
+                  <p className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-300">
+                    <ClockIcon width={16} height={16} className="mt-0.5 shrink-0" />
+                    <span>
+                      Outcome unconfirmed. Check the provider and follow the{" "}
+                      <a href={reconciliationGuideUrl} className="font-medium text-brand underline">reconciliation guide</a>{" "}
+                      before retrying to avoid duplicates.
+                    </span>
+                  </p>
+                ) : null}
                 {post.lastError && post.status !== "published" ? (
                   <p className="flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-sm text-rose-600 dark:text-rose-300">
                     <AlertIcon width={16} height={16} className="mt-0.5 shrink-0" />

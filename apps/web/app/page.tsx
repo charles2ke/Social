@@ -11,6 +11,7 @@ import {
   callApi,
   errorMessage,
   isEditable,
+  reconciliationGuideUrl,
   type PostStatus,
   type PublishNowResponse,
   type PublishResult,
@@ -22,7 +23,7 @@ import { StorageNotice, useStorageMode } from "./components/storage-notice";
 type Compatibility = { platform: string; compatible: boolean; reason?: string };
 type PlatformInfo = { id: string; textConstraints?: TextConstraints };
 /** `postsLink` appends a link to the Posts page, where the saved post can be found. */
-type Status = { message: string; tone: "info" | "warning" | "error" | "success"; postsLink?: boolean };
+type Status = { message: string; tone: "info" | "warning" | "error" | "success"; postsLink?: boolean; reconciliationLink?: boolean };
 type Action = "loading" | "saving" | "publishing" | "scheduling";
 
 const defaultPlatforms = ["instagram"];
@@ -270,10 +271,11 @@ export default function Dashboard() {
         const unknown = published.results.filter((result) => result.status === "unknown");
         setStatus({
           message: unknown.length
-            ? `A publish outcome is unconfirmed for ${unknown.map((result) => platformMeta(result.platform).label).join(", ")}. Check the platform before retrying to avoid duplicates.`
+            ? `A publish outcome is unconfirmed for ${unknown.map((result) => platformMeta(result.platform).label).join(", ")}. Check the provider and follow the reconciliation workflow before retrying to avoid duplicates.`
             : "Some platforms failed, so the post was saved as failed. Fix it and publish again — platforms that already succeeded are skipped.",
           tone: "error",
           postsLink: true,
+          reconciliationLink: unknown.length > 0,
         });
       }
     } catch (error) { if (session.current === activeSession) fail(error); }
@@ -590,6 +592,9 @@ export default function Dashboard() {
             }`}
           >
             {status.message}
+            {status.reconciliationLink ? (
+              <>{" "}<a href={reconciliationGuideUrl} className="font-medium text-brand underline">Reconciliation guide</a>.</>
+            ) : null}
             {status.postsLink ? (
               <>
                 {" "}

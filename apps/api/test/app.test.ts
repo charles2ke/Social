@@ -117,8 +117,12 @@ describe("reconciling unconfirmed attempts", () => {
     expect((await send({ outcome: "resend" })).statusCode).toBe(400);
     expect((await send({ outcome: "published", expectedAttempt: "attempt-1" })).statusCode).toBe(400);
     expect((await send({ outcome: "resend", expectedAttempt: "attempt-1", externalPostId: "id" })).statusCode).toBe(400);
-    expect((await send({ outcome: "published", expectedAttempt: "attempt-1", externalPostId: "urn:post:1" })).json()).toEqual({ reconciled: true });
-    expect(reconcile).toHaveBeenCalledWith("12345678", "linkedin", { outcome: "published", expectedAttempt: "attempt-1", externalPostId: "urn:post:1" });
+    for (const externalPostId of ["", "   ", "id\u0000value", "id\u001fvalue", "x".repeat(201)]) {
+      expect((await send({ outcome: "published", expectedAttempt: "attempt-1", externalPostId })).statusCode).toBe(400);
+    }
+    expect(reconcile).not.toHaveBeenCalled();
+    expect((await send({ outcome: "published", expectedAttempt: "attempt-1", externalPostId: "v_pub_url~v2.123456789" })).json()).toEqual({ reconciled: true });
+    expect(reconcile).toHaveBeenCalledWith("12345678", "linkedin", { outcome: "published", expectedAttempt: "attempt-1", externalPostId: "v_pub_url~v2.123456789" });
     expect((await send({ outcome: "resend", expectedAttempt: "attempt-1" })).statusCode).toBe(409);
     expect((await send({ outcome: "resend", expectedAttempt: "attempt-1" })).statusCode).toBe(404);
     expect((await app.inject({ method: "POST", url: "/posts/12345678/reconcile/not-a-platform", headers: auth, payload: {} })).statusCode).toBe(400);

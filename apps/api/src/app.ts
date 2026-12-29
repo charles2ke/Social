@@ -23,7 +23,7 @@ import type { ApiConfig } from "./config.js";
 import { createOAuthStates } from "./oauth-state.js";
 import { hasOverrides, parsePlatformOverrides } from "./overrides.js";
 import { isEditable, PostValidationError, type PostInput, type PostPublisher, type PostRepository, type PostStatus } from "./posts.js";
-import { isUnknownPublishError } from "./publishing.js";
+import { isUnknownPublishError } from "./publish-outcome.js";
 import type { Publisher } from "./publisher.js";
 
 declare module "fastify" {
@@ -49,6 +49,13 @@ const postStatuses = ["draft", "scheduled", "publishing", "published", "failed",
 const isPostStatus = (value: string): value is PostStatus => (postStatuses as readonly string[]).includes(value);
 /** Accepts both the in-memory repository's UUIDs and Postgres' cuids. */
 const isPostId = (value: string) => /^[0-9a-z-]{8,64}$/i.test(value);
+/** Provider post ids are opaque, bounded, nonblank strings without control characters. */
+const isExternalPostId = (value: unknown): value is string =>
+  typeof value === "string" && value.length <= 200 && value.trim().length > 0 &&
+  [...value].every((char) => {
+    const code = char.codePointAt(0)!;
+    return code >= 32 && (code < 127 || code > 159);
+  });
 /** Platform post ids (numeric ids, `page_post` ids, LinkedIn URNs, YouTube ids) — never a path. */
 const isPlatformPostId = (value: string) => /^[\w:-][\w:.-]{0,199}$/.test(value);
 /** Request bodies are untrusted JSON: anything but an object (null, an array, a string) counts as empty. */
@@ -328,7 +335,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       return reply.code(400).send({ error: "expectedAttempt is required" });
     }
     if (outcome !== "published" && outcome !== "resend") return reply.code(400).send({ error: "outcome must be published or resend" });
-    if (outcome === "published" && (typeof externalPostId !== "string" || !isPlatformPostId(externalPostId))) {
+    if (outcome === "published" && !isExternalPostId(externalPostId)) {
       return reply.code(400).send({ error: "A valid externalPostId is required" });
     }
     if (outcome === "resend" && externalPostId !== undefined) return reply.code(400).send({ error: "externalPostId is only valid for published" });

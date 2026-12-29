@@ -2,6 +2,8 @@ import { apiUrl } from "./config";
 import type { MediaAttachment } from "./media";
 import { clearSession, sessionToken } from "./session";
 
+export const reconciliationGuideUrl = "https://github.com/charles2ke/Social#scheduling";
+
 /** Mirrors `StoredPost` in apps/api/src/posts.ts. */
 export type PostStatus = "draft" | "scheduled" | "publishing" | "published" | "failed" | "cancelled";
 export type PostAttempt = { platform: string; status: string; externalPostId?: string; error?: string; reconciliationToken?: string };
@@ -43,6 +45,10 @@ export const attemptFor = (post: StoredPost, platform: string) => post.attempts?
  */
 export const remainingPlatforms = (post: StoredPost) =>
   post.platforms.filter((platform) => !["success", "pending"].includes(attemptFor(post, platform)?.status ?? ""));
+
+/** A final publish call needs no provider send when every selected platform is confirmed successful. */
+export const canFinalize = (post: StoredPost) =>
+  post.platforms.length > 0 && post.platforms.every((platform) => attemptFor(post, platform)?.status === "success");
 
 /** A non-2xx API reply, carrying the API's message and, for a 409, the post as it currently is. */
 export class ApiError extends Error {

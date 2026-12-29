@@ -164,12 +164,90 @@ test("warns when publishing has an unconfirmed platform outcome", async ({ page 
     const posts = await response.json() as { id: string }[];
     return route.fulfill({ response, json: published ? posts.map((post) => post.id === id ? settled : post) : posts });
   });
+  await page.getByRole("button", { name: "Publish now" }).click();
+  await expect(page.getByRole("status")).toContainText("unconfirmed");
+  await expect(page.getByRole("status").getByRole("link", { name: "Reconciliation guide" })).toHaveAttribute(
+    "href", "https://github.com/charles2ke/Social#scheduling",
+  );
+  // Exercise the list's unknown response independently of the composer response.
+  published = false;
   await page.goto("/posts");
   const card = page.getByRole("article").filter({ hasText: text });
   await card.getByRole("button", { name: "Publish now" }).click();
-
   await expect(page.getByRole("status")).toContainText("Outcome unconfirmed for LinkedIn");
+  await expect(page.getByRole("status").getByRole("link", { name: "Reconciliation guide" })).toHaveAttribute(
+    "href", "https://github.com/charles2ke/Social#scheduling",
+  );
   await expect(card.getByRole("listitem")).toContainText("unconfirmed");
+  await expect(card.getByRole("button", { name: "Retry" })).toBeDisabled();
+  await expect(card).toContainText("provider request timed out");
+  await expect(card.getByRole("link", { name: "reconciliation guide" })).toHaveAttribute(
+    "href", "https://github.com/charles2ke/Social#scheduling",
+  );
+});
+
+test("finalizes a reconciled failed post without resending confirmed platforms", async ({ page }) => {
+  const text = uniqueText("Reconciled publish");
+  await page.goto("/");
+  await page.getByLabel("Post text").fill(text);
+  await choosePlatforms(page, ["LinkedIn"]);
+  await page.getByRole("button", { name: "Save draft" }).click();
+  await expect(page.getByRole("status")).toContainText("Draft saved.");
+  const id = new URL(page.url()).searchParams.get("post");
+  expect(id).toBeTruthy();
+
+  const reconciled = {
+    id,
+    text,
+    media: [],
+    platforms: ["linkedin"],
+    status: "failed",
+    createdAt: new Date().toISOString(),
+    lastError: "linkedin: provider request timed out",
+    attempts: [{
+      platform: "linkedin",
+      status: "success",
+      externalPostId: "linkedin-confirmed",
+    }],
+  };
+  const published = { ...reconciled, status: "published", lastError: undefined };
+  let finalized = false;
+  await page.route(`${apiOrigin}/posts`, (route) => route.fulfill({ json: [finalized ? published : reconciled] }));
+  await page.route(`${apiOrigin}/posts/${id}/publish`, (route) => {
+    finalized = true;
+    return route.fulfill({ json: { post: published, results: [] } });
+  });
+
+  await page.goto("/posts");
+  const card = page.getByRole("article").filter({ hasText: text });
+  await expect(card.getByRole("listitem")).toContainText("published");
+  await expect(card.getByRole("button", { name: "Finalize" })).toBeEnabled();
+  await card.getByRole("button", { name: "Finalize" }).click();
+  await expect(page.getByRole("status")).toContainText("Post finalized as published.");
+  await expect(card).toContainText("Published");
+  await page.reload();
+  await expect(card).toContainText("Published");
+  await expect(card.getByRole("button", { name: "Finalize" })).toHaveCount(0);
+});
+
+test("does not finalize while any selected platform is unconfirmed", async ({ page }) => {
+  const createdAt = new Date().toISOString();
+  await page.route(`${apiOrigin}/posts`, (route) => route.fulfill({ json: [
+    {
+      id: "mixed-pending", text: "Mixed pending", media: [], platforms: ["linkedin", "instagram"],
+      status: "failed", createdAt, attempts: [
+        { platform: "linkedin", status: "success" },
+        { platform: "instagram", status: "pending", reconciliationToken: "attempt-token" },
+      ],
+    },
+    { id: "empty-platforms", text: "Empty platforms", media: [], platforms: [], status: "draft", createdAt },
+  ] }));
+  await page.goto("/posts");
+  const pending = page.getByRole("article").filter({ hasText: "Mixed pending" });
+  await expect(pending.getByRole("button", { name: "Retry" })).toBeDisabled();
+  await expect(pending.getByRole("button", { name: "Finalize" })).toHaveCount(0);
+  const empty = page.getByRole("article").filter({ hasText: "Empty platforms" });
+  await expect(empty.getByRole("button", { name: "Publish now" })).toBeDisabled();
 });
 
 test("schedules a post, warns that memory mode never publishes it, and cancels it", async ({ page }) => {
