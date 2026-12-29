@@ -18,6 +18,7 @@ type AssetStatus = {
 
 const READY_STATUSES = new Set(["AVAILABLE"]);
 const FAILED_STATUSES = new Set(["FAILED", "PROCESSING_FAILED", "CLIENT_ERROR", "ERROR"]);
+const BLOCKED_ASSET_STATUSES = new Set(["BLOCKED", "ABANDONED"]);
 const ASYNC_STATUS_ATTEMPTS = 10;
 const ASYNC_STATUS_DELAY_MS = 500;
 
@@ -79,25 +80,21 @@ async function uploadAsset(ctx: AdapterContext, owner: string, kind: MediaKind, 
   return asset;
 }
 
-function assetStatuses(status: AssetStatus): string[] {
-  const statuses = [
-    ...(status.status ? [status.status] : []),
-    ...(status.value?.status ? [status.value.status] : []),
-    ...(status.recipes?.map((recipe) => recipe.status ?? "") ?? []),
-    ...(status.value?.recipes?.map((recipe) => recipe.status ?? "") ?? []),
-  ];
-  return statuses.map((value) => value.toUpperCase());
-}
-
 /** Video recipes are asynchronous. Poll at a bounded cadence and never share a failed asset. */
 async function waitForAsset(ctx: AdapterContext, asset: string): Promise<void> {
   for (let attempt = 0; attempt < ASYNC_STATUS_ATTEMPTS; attempt++) {
-    const status = await ctx.request<AssetStatus>(`${API}/v2/assets/${encodeURIComponent(asset)}?fields=status,recipes`);
-    const statuses = assetStatuses(status);
+    const response = await ctx.request<AssetStatus>(`${API}/v2/assets/${encodeURIComponent(asset)}?fields=status,recipes`);
+    const status = response.value ?? response;
+    // The asset's ALLOWED flag controls serving; AVAILABLE belongs to its recipes.
+    const assetStatus = status.status?.toUpperCase();
+    const statuses = (status.recipes ?? []).map((recipe) => recipe.status?.toUpperCase() ?? "");
+    if (assetStatus && BLOCKED_ASSET_STATUSES.has(assetStatus)) {
+      throw new Error(`LinkedIn media asset ${asset} cannot be served (${assetStatus})`);
+    }
     if (statuses.some((value) => FAILED_STATUSES.has(value))) {
       throw new Error(`LinkedIn media asset ${asset} failed processing (${statuses.join(", ")})`);
     }
-    if (statuses.length && statuses.every((value) => READY_STATUSES.has(value))) return;
+    if ((!assetStatus || assetStatus === "ALLOWED") && statuses.length && statuses.every((value) => READY_STATUSES.has(value))) return;
     if (attempt + 1 < ASYNC_STATUS_ATTEMPTS) {
       await new Promise((resolve) => setTimeout(resolve, ASYNC_STATUS_DELAY_MS));
     }

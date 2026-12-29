@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigurationError, PlatformApiError, UnsupportedOperation, createAdapters, isExpired, redactSecrets } from "../src/index.js";
 
 type Call = { url: string; init?: RequestInit };
@@ -170,7 +170,7 @@ describe("publishing", () => {
     const { calls, doFetch } = stubFetch([
       registered("urn:v"),
       { status: 201, body: "" },
-      { body: { status: "AVAILABLE" } },
+      { body: { status: "ALLOWED", recipes: [{ status: "AVAILABLE" }] } },
       { body: { id: "urn:li:share:3" } },
     ]);
     await createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, { text: "Clip", mediaUrls: ["https://cdn.example/a.mp4"] });
@@ -183,7 +183,7 @@ describe("publishing", () => {
     const { calls, doFetch } = stubFetch([
       registered("urn:v"),
       { status: 201, body: "" },
-      { body: { status: "PROCESSING_FAILED" } },
+      { body: { status: "ALLOWED", recipes: [{ status: "PROCESSING_FAILED" }] } },
     ]);
     await expect(
       createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, {
@@ -198,7 +198,7 @@ describe("publishing", () => {
     const { calls, doFetch } = stubFetch([
       registered("urn:v"),
       { status: 201, body: "" },
-      { body: { status: "AVAILABLE", recipes: [{ status: "AVAILABLE" }, { status: "FAILED" }] } },
+      { body: { status: "ALLOWED", recipes: [{ status: "AVAILABLE" }, { status: "FAILED" }] } },
     ]);
     await expect(createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, {
       text: "Clip",
@@ -211,8 +211,8 @@ describe("publishing", () => {
     const { calls, doFetch } = stubFetch([
       registered("urn:v"),
       { status: 201, body: "" },
-      { body: { recipes: [{ status: "AVAILABLE" }, { status: "PROCESSING" }] } },
-      { body: { recipes: [{ status: "AVAILABLE" }, { status: "AVAILABLE" }] } },
+      { body: { status: "ALLOWED", recipes: [{ status: "AVAILABLE" }, { status: "PROCESSING" }] } },
+      { body: { status: "ALLOWED", recipes: [{ status: "AVAILABLE" }, { status: "AVAILABLE" }] } },
       { body: { id: "urn:li:share:3" } },
     ]);
     await createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, {
@@ -226,6 +226,42 @@ describe("publishing", () => {
       "https://api.linkedin.com/v2/assets/urn%3Av?fields=status,recipes",
       "https://api.linkedin.com/v2/ugcPosts",
     ]);
+  });
+
+  it.each(["BLOCKED", "ABANDONED"])("does not share a LinkedIn asset whose serving status is %s", async (status) => {
+    const { calls, doFetch } = stubFetch([
+      registered("urn:v"),
+      { status: 201, body: "" },
+      { body: { status, recipes: [{ status: "AVAILABLE" }] } },
+    ]);
+    await expect(createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, {
+      text: "Clip",
+      mediaUrls: ["https://cdn.example/a.mp4"],
+    })).rejects.toThrow(/cannot be served/);
+    expect(calls).toHaveLength(3);
+  });
+
+  it.each([{ recipes: [] }, { recipes: [{ status: "PROCESSING" }] }])("bounds readiness checks even when the asset is allowed (%j)", async ({ recipes }) => {
+    vi.useFakeTimers();
+    try {
+      const { calls, doFetch } = stubFetch([
+        registered("urn:v"),
+        { status: 201, body: "" },
+        ...Array.from({ length: 10 }, () => ({ body: { status: "ALLOWED", recipes } })),
+      ]);
+      const publishing = createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, {
+        text: "Clip",
+        mediaUrls: ["https://cdn.example/a.mp4"],
+      });
+      const outcome = publishing.then((result) => result, (error: unknown) => error);
+      await vi.runAllTimersAsync();
+      expect(await outcome).toBeInstanceOf(Error);
+      expect(await outcome).toMatchObject({ message: expect.stringMatching(/did not become ready/) });
+      expect(calls).toHaveLength(12);
+      expect(calls.some(({ url }) => url.endsWith("/ugcPosts"))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("never sends the LinkedIn token to another host, or posts after a failed upload", async () => {
