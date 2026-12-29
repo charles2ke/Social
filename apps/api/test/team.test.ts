@@ -497,6 +497,47 @@ it("preserves direct publish publishedAt in the response", async () => {
   }
 });
 
+it("allows unrelated PostgreSQL edits while one post row is locked", async () => {
+  const accounts = createMemoryAccountRepository();
+  const posts = await createPrismaPostRepository({ prisma });
+  const members = await createPrismaMemberRepository({ prisma });
+  const first = await posts.create({ text: "First", platforms: ["linkedin"] });
+  const second = await posts.create({ text: "Second", platforms: ["linkedin"] });
+  let release = () => {};
+  let ready = () => {};
+  const held = new Promise<void>((resolve) => { ready = resolve; });
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  const lock = prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM posts WHERE id = ${first.id} FOR UPDATE`;
+    ready();
+    await hold;
+  });
+  await held;
+  let started = () => {};
+  const updateStarted = new Promise<void>((resolve) => { started = resolve; });
+  const update = posts.update.bind(posts);
+  vi.spyOn(posts, "update").mockImplementation(async (...args) => {
+    if (args[0] === first.id) started();
+    return update(...args);
+  });
+  const app = await buildApp({ config: loadConfig({ MOCK_MODE: "true", ADMIN_TOKEN: adminToken }), accounts, posts, members, publisher: createPublisher(accounts, { mockMode: true }) });
+  const headers = { authorization: ["Bearer", adminToken].join(" ") };
+  const blocked = app.inject({ method: "POST", url: `/drafts/${first.id}`, headers, payload: { text: "Waiting" } }).then((response) => response);
+  try {
+    await updateStarted;
+    const independent = await Promise.race([
+      app.inject({ method: "POST", url: `/drafts/${second.id}`, headers, payload: { text: "Independent" } }).then((response) => response.statusCode),
+      new Promise<number>((resolve) => setTimeout(() => resolve(0), 1_000)),
+    ]);
+    expect(independent).toBe(200);
+  } finally {
+    release();
+    await lock;
+    await blocked;
+    await app.close();
+  }
+});
+
 it("requires approval from a lone admin when REQUIRE_APPROVAL is set", async () => {
   const accounts = createMemoryAccountRepository();
   const app = await buildApp({ config: loadConfig({ MOCK_MODE: "true", REQUIRE_APPROVAL: "true" }), accounts, posts: createMemoryPostRepository(), publisher: createPublisher(accounts, { mockMode: true }) });

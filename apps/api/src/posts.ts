@@ -94,6 +94,8 @@ export type ReviewResult =
  * approved is refused (`ApprovalRequiredError`) instead of queued or published.
  */
 export interface PostRepository {
+  /** Shared identity for repositories synchronized by the same database. */
+  readonly policyLock?: object;
   /** Newest first. */
   list(status?: PostStatus): Promise<StoredPost[]>;
   /** Text only, for the posts referenced by an analytics result. */
@@ -537,6 +539,7 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
     ({ approvalStatus: "PENDING", approvalSubmissionId: randomUUID(), approvalBy: actorOf(context), approvalAt: new Date(), approvalNote: null }) as const;
 
   return {
+    policyLock: prisma,
     async list(status) {
       const rows = await prisma.post.findMany({
         where: status ? { status: toStatusEnum(status) } : undefined,

@@ -231,7 +231,10 @@ export default function Dashboard() {
 
   const saveDraft = async () => {
     if (busy) return;
-    if (!text.trim() && media.length === 0) { setStatus({ message: "Write something or attach media before saving", tone: "error" }); return; }
+    if (!text.trim() && media.length === 0 && Object.keys(chosenOverrides(overrides, selected)).length === 0) {
+      setStatus({ message: "Write something, attach media, or customize text for a platform before saving", tone: "error" });
+      return;
+    }
     const activeSession = session.current;
     setBusy("saving"); setResults([]); setStatus({ message: "Saving…", tone: "info" });
     try {
@@ -247,6 +250,10 @@ export default function Dashboard() {
     event.preventDefault();
     if (busy) return;
     if (selected.length === 0) { setStatus({ message: "Choose at least one platform to publish to", tone: "error" }); return; }
+    if (!text.trim() && media.length === 0 && Object.keys(chosenOverrides(overrides, selected)).length === 0) {
+      setStatus({ message: "Write something, attach media, or customize text for a platform", tone: "error" });
+      return;
+    }
     if (tooLong.length > 0) {
       const names = tooLong.map((platform) => platformMeta(platform).label).join(", ");
       setStatus({ message: `The text is too long for ${names}. Shorten it, or customize the text for ${tooLong.length === 1 ? "that platform" : "those platforms"}.`, tone: "error" });
@@ -268,10 +275,14 @@ export default function Dashboard() {
         const saved = await store(content, activeSession);
         if (session.current !== activeSession) return;
         track(saved);
-        const submitted = saved.approval?.status === "pending" ? saved : await callApi<StoredPost>(`/posts/${encodeURIComponent(saved.id)}/submit`, { method: "POST" });
+        const submitted = saved.approval?.status === "pending" || saved.approval?.status === "approved"
+          ? saved
+          : await callApi<StoredPost>(`/posts/${encodeURIComponent(saved.id)}/submit`, { method: "POST" });
         if (session.current !== activeSession) return;
         track(submitted);
-        const message = submitted.status === "scheduled"
+        const message = submitted.approval?.status === "approved"
+          ? "Already approved. It can be scheduled or published."
+          : submitted.status === "scheduled"
           ? "Submitted for approval. It stays queued for its current time."
           : "Submitted for approval. Once approved, it can be scheduled or published.";
         setStatus({ message, tone: "success", postsLink: true });
@@ -393,7 +404,6 @@ export default function Dashboard() {
             value={text}
             onChange={(event) => setText(event.target.value)}
             placeholder="Share an update…"
-            required
             className="field min-h-40 resize-y leading-relaxed"
           />
           {usages.length > 0 ? (

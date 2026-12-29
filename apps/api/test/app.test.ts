@@ -29,6 +29,24 @@ async function setup(options: { env?: Record<string, string>; posts?: PostReposi
 }
 
 describe("concurrent post validation", () => {
+  it("schedules a saved draft using its current platforms when they are omitted", async () => {
+    const app = await setup();
+    try {
+      const created = await app.inject({ method: "POST", url: "/drafts", headers: auth, payload: { text: "Planned", platforms: ["linkedin"] } });
+      const { id } = created.json();
+      await app.inject({ method: "POST", url: `/drafts/${id}`, headers: auth, payload: { platforms: ["facebook"] } });
+      const response = await app.inject({ method: "POST", url: "/schedule", headers: auth, payload: { id, scheduledFor: new Date(Date.now() + 60_000).toISOString() } });
+      expect(response.statusCode).toBe(201);
+      expect(response.json()).toMatchObject({ status: "scheduled", platforms: ["facebook"] });
+      const empty = await app.inject({ method: "POST", url: "/schedule", headers: auth, payload: { id, platforms: [], scheduledFor: new Date(Date.now() + 60_000).toISOString() } });
+      expect(empty.statusCode).toBe(400);
+      const missing = await app.inject({ method: "POST", url: "/schedule", headers: auth, payload: { text: "New", scheduledFor: new Date(Date.now() + 60_000).toISOString() } });
+      expect(missing.statusCode).toBe(400);
+    } finally {
+      await app.close();
+    }
+  });
+
   it.each(["update", "schedule", "publish"] as const)("validates the latest state at %s and returns 400", async (operation) => {
     const repository = createMemoryPostRepository();
     const post = await repository.create({ text: "short", platforms: ["linkedin"] });

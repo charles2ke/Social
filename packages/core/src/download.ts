@@ -45,6 +45,8 @@ export type DownloadOptions = {
   maxRedirects?: number;
   /** Socket inactivity timeout, so a stalled server can't hold a publish forever. */
   timeoutMs?: number;
+  /** Cancels DNS/socket/body work when the caller's bounded operation ends. */
+  signal?: AbortSignal;
   /** Which resolved addresses may be contacted; defaults to public addresses only. */
   isAllowedAddress?: (address: string) => boolean;
 };
@@ -70,10 +72,10 @@ function guardedLookup(isAllowed: (address: string) => boolean): LookupFunction 
   };
 }
 
-function get(url: URL, lookup: LookupFunction, timeoutMs: number): Promise<http.IncomingMessage> {
+function get(url: URL, lookup: LookupFunction, timeoutMs: number, signal?: AbortSignal): Promise<http.IncomingMessage> {
   return new Promise((resolve, reject) => {
     const client = url.protocol === "https:" ? https : http;
-    const request = client.get(url, { lookup, headers: { Accept: "video/*, image/*;q=0.9, */*;q=0.1" } }, resolve);
+    const request = client.get(url, { lookup, signal, headers: { Accept: "video/*, image/*;q=0.9, */*;q=0.1" } }, resolve);
     request.setTimeout(timeoutMs, () => request.destroy(new DownloadError(`Media download stalled for ${timeoutMs} ms`)));
     request.on("error", reject);
   });
@@ -89,7 +91,7 @@ const redirectStatuses = new Set([301, 302, 303, 307, 308]);
  * at `maxBytes` instead of being buffered without limit.
  */
 export async function downloadMedia(url: string, options: DownloadOptions): Promise<DownloadedMedia> {
-  const { maxBytes, maxRedirects = 3, timeoutMs = 30_000, isAllowedAddress = isPublicAddress } = options;
+  const { maxBytes, maxRedirects = 3, timeoutMs = 30_000, signal, isAllowedAddress = isPublicAddress } = options;
   const lookup = guardedLookup(isAllowedAddress);
   let current: URL;
   try { current = new URL(url); } catch { throw new DownloadError("Media URL is not a valid URL"); }
@@ -100,7 +102,8 @@ export async function downloadMedia(url: string, options: DownloadOptions): Prom
     // Node connects to IP literals without calling `lookup`, so they are checked here.
     if (isIP(host) && !isAllowedAddress(host)) throw new DownloadError(`Refusing to download media from ${host}: it is a private or reserved address`);
 
-    const response = await get(current, lookup, timeoutMs);
+    signal?.throwIfAborted();
+    const response = await get(current, lookup, timeoutMs, signal);
     const status = response.statusCode ?? 0;
     if (redirectStatuses.has(status)) {
       response.destroy();

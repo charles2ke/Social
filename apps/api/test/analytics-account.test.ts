@@ -32,10 +32,47 @@ it("captures with the publishing account, never the replacement account, and ski
     await accounts.connect("linkedin", { id: "a", name: "Original" }, { accessToken: "test-original-reconnected" });
     expect((await accounts.findByPlatform("linkedin"))?.id).toBe(b.id);
     expect((await app.inject({ method: "POST", url: "/analytics/snapshots", payload: {} })).json()).toEqual({ captured: 1, skipped: 0, failed: [] });
-    expect(metrics).toHaveBeenCalledWith(expect.objectContaining({ accessToken: "test-original-reconnected" }), { platformPostId: "original-post" });
+    expect(metrics).toHaveBeenCalledWith(expect.objectContaining({ accessToken: "test-original-reconnected" }), { platformPostId: "original-post" }, { signal: expect.any(AbortSignal) });
     expect(add).toHaveBeenCalledWith(expect.objectContaining({ accountId: a.id }), expect.any(String), expect.any(Number));
   } finally {
     await app.close();
+  }
+});
+
+it("queues a manual capture with its shorter interval behind an automatic capture", async () => {
+  const accounts = createMemoryAccountRepository();
+  const analytics = createMemoryAnalyticsRepository();
+  const posts = createMemoryPostRepository();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const automaticStarted = new Promise<void>((resolve) => { started = resolve; });
+  const attempted = vi.spyOn(analytics, "attempted").mockImplementationOnce(async () => {
+    started();
+    await held;
+    return [];
+  });
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const app = await buildApp({
+    config: { ...loadConfig({ MOCK_MODE: "true" }), analyticsIntervalMs: 3_600_000 },
+    accounts, posts, analytics, publisher: createPublisher(accounts, { mockMode: true }),
+  });
+  try {
+    vi.advanceTimersByTime(3_600_000);
+    await automaticStarted;
+    const manual = app.inject({ method: "POST", url: "/analytics/snapshots", payload: {} }).then((response) => response);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(attempted).toHaveBeenCalledTimes(1);
+    release();
+    expect((await manual).json()).toEqual({ captured: 0, skipped: 0, failed: [] });
+    expect(attempted).toHaveBeenCalledTimes(2);
+    const manualFrom = attempted.mock.calls[1][0].getTime();
+    expect(Date.now() - manualFrom).toBeGreaterThanOrEqual(60_000);
+    expect(Date.now() - manualFrom).toBeLessThan(65_000);
+  } finally {
+    release();
+    await app.close();
+    vi.useRealTimers();
   }
 });
 

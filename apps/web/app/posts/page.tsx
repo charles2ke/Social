@@ -170,7 +170,7 @@ export default function PostsPage() {
 
   const schedule = (post: StoredPost, when: string) =>
     void run(post, async () => {
-      replace(await callApi<StoredPost>("/schedule", { body: { id: post.id, platforms: post.platforms, scheduledFor: when } }));
+      replace(await callApi<StoredPost>("/schedule", { body: { id: post.id, scheduledFor: when } }));
       return { message: `Queued for ${formatDate(when)}.`, tone: "success" };
     });
 

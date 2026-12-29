@@ -60,6 +60,7 @@ model Account {
   platform    Platform
   displayName String   @map("display_name")
   externalId  String   @map("external_id")
+  requiresReconnect Boolean @default(false) @map("requires_reconnect")
   createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
   updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz
 

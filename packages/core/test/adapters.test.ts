@@ -1,10 +1,13 @@
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigurationError, PlatformApiError, UnsupportedOperation, createAdapters, isExpired, redactSecrets } from "../src/index.js";
 
 type Call = { url: string; init?: RequestInit };
 
 /** Records outbound calls and replays queued responses, so no network is used. */
-function stubFetch(responses: (Partial<Response> | { status?: number; body?: unknown; headers?: Record<string, string> })[]) {
+function stubFetch(responses: (Partial<Response> | { status?: number; body?: unknown; stream?: ReadableStream<Uint8Array> | null; headers?: Record<string, string> })[]) {
   const calls: Call[] = [];
   let index = 0;
   const doFetch = async (url: string, init?: RequestInit) => {
@@ -15,6 +18,7 @@ function stubFetch(responses: (Partial<Response> | { status?: number; body?: unk
       ok: status < 400,
       status,
       headers: new Headers(next.headers ?? {}),
+      body: next.stream ?? null,
       text: async () => (typeof next.body === "string" ? next.body : JSON.stringify(next.body ?? {})),
     } as Response;
   };
@@ -145,30 +149,51 @@ describe("publishing", () => {
     expect(bodyOf(calls[0])).toEqual({ file_url: "https://cdn.example/a.mp4", description: "Clip" });
   });
 
-  const registered = (asset: string, uploadUrl = `https://api.linkedin.com/mediaUpload/${asset}`) => ({
-    body: { value: { asset, uploadMechanism: { "com.linkedin.digitalmedia.uploading.MediaUploadHttpRequest": { uploadUrl, headers: {} } } } },
+  const assetUrn = (key: string) => `urn:li:digitalmediaAsset:${key}`;
+  const registered = (key: string, uploadUrl = `https://api.linkedin.com/mediaUpload/${key}`) => ({
+    body: { value: { asset: assetUrn(key), uploadMechanism: { "com.linkedin.digitalmedia.uploading.MediaUploadHttpRequest": { uploadUrl, headers: {} } } } },
   });
   const downloadAs = (contentType: string) => async (url: string) => ({ bytes: new TextEncoder().encode(url), contentType });
 
   it("uploads LinkedIn images and shares their assets", async () => {
-    const { calls, doFetch } = stubFetch([registered("urn:a"), { status: 201, body: "" }, registered("urn:b"), { status: 201, body: "" }, { body: { id: "urn:li:share:2" } }]);
+    const { calls, doFetch } = stubFetch([registered("asset-a"), { status: 201, body: "" }, registered("asset-b"), { status: 201, body: "" }, { body: { id: "urn:li:share:2" } }]);
     const linkedin = createAdapters({ env, fetch: doFetch, download: downloadAs("image/png") }).linkedin;
     const result = await linkedin.publish(token, { text: "Pics", media: [{ url: "https://cdn.example/a.png", kind: "image", altText: "Chart" }, { url: "https://cdn.example/b.png", kind: "image" }] });
-    expect(calls[0].url).toBe("https://api.linkedin.com/v2/assets?action=registerUpload");
+    expect(calls[0].url).toBe("https://api.linkedin.com/rest/assets?action=registerUpload");
+    expect(calls[0].init?.headers).toMatchObject({ "Linkedin-Version": "202611" });
+    expect(calls[0].init?.signal).toBe(calls[1].init?.signal);
+    expect(calls[1].init?.signal).toBe(calls[2].init?.signal);
     expect(bodyOf(calls[0]).registerUploadRequest).toMatchObject({ owner: "urn:li:person:acct-1", recipes: ["urn:li:digitalmediaRecipe:feedshare-image"] });
     expect(bodyOf(calls[0]).registerUploadRequest.supportedUploadMechanism).toEqual(["SYNCHRONOUS_UPLOAD"]);
-    expect(calls[1]).toMatchObject({ url: "https://api.linkedin.com/mediaUpload/urn:a", init: { method: "PUT" } });
+    expect(calls[1]).toMatchObject({ url: "https://api.linkedin.com/mediaUpload/asset-a", init: { method: "PUT" } });
     expect(new TextDecoder().decode(calls[1].init?.body as Uint8Array)).toBe("https://cdn.example/a.png");
     expect(bodyOf(calls[4]).specificContent["com.linkedin.ugc.ShareContent"]).toMatchObject({
       shareMediaCategory: "IMAGE",
-      media: [{ status: "READY", media: "urn:a", description: { text: "Chart" } }, { status: "READY", media: "urn:b" }],
+      media: [{ status: "READY", media: assetUrn("asset-a"), description: { text: "Chart" } }, { status: "READY", media: assetUrn("asset-b") }],
     });
+    expect(calls[4].init?.signal).toBeNull();
     expect(result.platformPostId).toBe("urn:li:share:2");
+  });
+
+  it("cancels the successful LinkedIn upload response body", async () => {
+    const cancelBody = vi.fn();
+    const stream = new ReadableStream<Uint8Array>({ cancel: cancelBody });
+    const { calls, doFetch } = stubFetch([
+      registered("asset-a"),
+      { status: 201, body: "", stream },
+      { body: { id: "urn:li:share:2" } },
+    ]);
+    await createAdapters({ env, fetch: doFetch, download: downloadAs("image/png") }).linkedin.publish(token, {
+      text: "Pic",
+      mediaUrls: ["https://cdn.example/a.png"],
+    });
+    expect(cancelBody).toHaveBeenCalledOnce();
+    expect(calls).toHaveLength(3);
   });
 
   it("uploads a LinkedIn video with the video recipe", async () => {
     const { calls, doFetch } = stubFetch([
-      registered("urn:v"),
+      registered("video-asset-1"),
       { status: 201, body: "" },
       { body: { status: "ALLOWED", recipes: [{ status: "AVAILABLE" }] } },
       { body: { id: "urn:li:share:3" } },
@@ -184,13 +209,14 @@ describe("publishing", () => {
     }).linkedin.publish(token, { text: "Clip", mediaUrls: ["https://cdn.example/a.mp4"] });
     expect(bodyOf(calls[0]).registerUploadRequest.recipes).toEqual(["urn:li:digitalmediaRecipe:feedshare-video"]);
     expect(downloadRequests).toEqual([{ maxBytes: 199_999_999 }]);
-    expect(calls[2].url).toContain("/v2/assets/");
+    expect(calls[2].url).toBe("https://api.linkedin.com/rest/assets/video-asset-1?fields=mediaArtifacts,recipes,id");
+    expect(calls[2].init?.headers).toMatchObject({ "Linkedin-Version": "202611" });
     expect(bodyOf(calls[3]).specificContent["com.linkedin.ugc.ShareContent"].shareMediaCategory).toBe("VIDEO");
   });
 
   it("does not share a LinkedIn video that fails processing", async () => {
     const { calls, doFetch } = stubFetch([
-      registered("urn:v"),
+      registered("video-asset-1"),
       { status: 201, body: "" },
       { body: { status: "ALLOWED", recipes: [{ status: "PROCESSING_FAILED" }] } },
     ]);
@@ -203,9 +229,178 @@ describe("publishing", () => {
     expect(calls).toHaveLength(3);
   });
 
+  it("cancels LinkedIn video processing waits when its publish signal aborts", async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const { calls, doFetch } = stubFetch([
+        registered("video-asset-1"),
+        { status: 201, body: "" },
+        { body: { status: "ALLOWED", recipes: [{ status: "PROCESSING" }] } },
+      ]);
+      const publishing = createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(
+        token,
+        { text: "Clip", mediaUrls: ["https://cdn.example/a.mp4"] },
+        { signal: controller.signal },
+      );
+      for (let attempt = 0; attempt < 20 && calls.length < 3; attempt++) await Promise.resolve();
+      expect(calls).toHaveLength(3);
+      controller.abort();
+      await expect(publishing).rejects.toMatchObject({ name: "AbortError" });
+      expect(calls.every(({ init }) => (init?.signal as AbortSignal).aborted)).toBe(true);
+      expect(calls.some(({ url }) => url.endsWith("/ugcPosts"))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("applies one preparation deadline to a stalled LinkedIn upload", async () => {
+    vi.useFakeTimers();
+    try {
+      const calls: Call[] = [];
+      let uploadSignal: AbortSignal | undefined;
+      const doFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+        calls.push({ url, init });
+        if (url.endsWith("/rest/assets?action=registerUpload")) {
+          return new Response(JSON.stringify(registered("asset-a").body), { headers: { "Content-Type": "application/json" } });
+        }
+        const signal = init?.signal as AbortSignal;
+        uploadSignal = signal;
+        return new Promise((_resolve, reject) => {
+          if (signal.aborted) reject(signal.reason);
+          else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      };
+      const publishing = createAdapters({ env, fetch: doFetch, download: downloadAs("image/png") }).linkedin.publish(token, {
+        text: "Pic",
+        mediaUrls: ["https://cdn.example/a.png"],
+      });
+      const outcome = publishing.then((result) => ({ result }), (error: unknown) => ({ error }));
+      for (let attempt = 0; attempt < 20 && calls.length < 2; attempt++) await Promise.resolve();
+      expect(calls).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      expect(await outcome).toMatchObject({ error: expect.objectContaining({ message: expect.stringMatching(/media preparation exceeded its 240000 ms deadline/) }) });
+      expect(uploadSignal?.aborted).toBe(true);
+      expect(calls.some(({ url }) => url.endsWith("/v2/ugcPosts"))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("uses one deadline across the downloads for every LinkedIn attachment", async () => {
+    vi.useFakeTimers();
+    try {
+      const signals: AbortSignal[] = [];
+      const download = vi.fn(async (_url: string, options: { signal?: AbortSignal }) => {
+        const signal = options.signal!;
+        signals.push(signal);
+        if (signals.length === 1) return { bytes: new Uint8Array([1]), contentType: "image/png" };
+        return new Promise<never>((_resolve, reject) => {
+          if (signal.aborted) reject(signal.reason);
+          else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      });
+      const { calls, doFetch } = stubFetch([]);
+      const publishing = createAdapters({ env, fetch: doFetch, download }).linkedin.publish(token, {
+        text: "Two pics",
+        mediaUrls: ["https://cdn.example/a.png", "https://cdn.example/b.png"],
+      });
+      const outcome = publishing.then((result) => ({ result }), (error: unknown) => ({ error }));
+      for (let attempt = 0; attempt < 20 && signals.length < 2; attempt++) await Promise.resolve();
+      expect(signals).toHaveLength(2);
+      expect(signals[0]).toBe(signals[1]);
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      expect(await outcome).toMatchObject({ error: expect.objectContaining({ message: expect.stringMatching(/media preparation exceeded its 240000 ms deadline/) }) });
+      expect(signals[1]?.aborted).toBe(true);
+      expect(calls).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("applies the preparation deadline while reading a stalled LinkedIn status body", async () => {
+    vi.useFakeTimers();
+    try {
+      const calls: Call[] = [];
+      let bodyAborted = false;
+      const doFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+        calls.push({ url, init });
+        if (url.endsWith("/rest/assets?action=registerUpload")) {
+          return new Response(JSON.stringify(registered("video-asset-1").body), { headers: { "Content-Type": "application/json" } });
+        }
+        if (init?.method === "PUT") return new Response(null, { status: 201 });
+        const signal = init?.signal as AbortSignal;
+        return new Response(new ReadableStream<Uint8Array>({
+          start(stream) {
+            signal.addEventListener("abort", () => {
+              bodyAborted = true;
+              stream.error(signal.reason);
+            }, { once: true });
+          },
+        }), { headers: { "Content-Type": "application/json" } });
+      };
+      const publishing = createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, {
+        text: "Clip",
+        mediaUrls: ["https://cdn.example/a.mp4"],
+      });
+      const outcome = publishing.then((result) => ({ result }), (error: unknown) => ({ error }));
+      for (let attempt = 0; attempt < 20 && calls.length < 3; attempt++) await Promise.resolve();
+      expect(calls).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(4 * 60_000);
+      expect(await outcome).toMatchObject({ error: expect.objectContaining({ message: expect.stringMatching(/media preparation exceeded its 240000 ms deadline/) }) });
+      expect(bodyAborted).toBe(true);
+      expect(calls.some(({ url }) => url.endsWith("/v2/ugcPosts"))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("aborts a LinkedIn processing response body when the caller cancels", async () => {
+    let markBodyStarted!: () => void;
+    const bodyStarted = new Promise<void>((resolve) => { markBodyStarted = resolve; });
+    let markConnectionClosed!: () => void;
+    const connectionClosed = new Promise<void>((resolve) => { markConnectionClosed = resolve; });
+    const provider = createServer((_request, response) => {
+      response.on("close", markConnectionClosed);
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.write('{"status":"ALLOWED","recipes":[');
+      markBodyStarted();
+    });
+    provider.listen(0, "127.0.0.1");
+    await once(provider, "listening");
+    const { port } = provider.address() as AddressInfo;
+    const controller = new AbortController();
+    const nativeFetch = globalThis.fetch;
+    const calls: Call[] = [];
+    const doFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+      calls.push({ url, init });
+      if (url.endsWith("/rest/assets?action=registerUpload")) {
+        return new Response(JSON.stringify(registered("video-asset-1").body), { headers: { "Content-Type": "application/json" } });
+      }
+      if (init?.method === "PUT") return new Response(null, { status: 201 });
+      return nativeFetch(`http://127.0.0.1:${port}`, init);
+    };
+    try {
+      const publishing = createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(
+        token,
+        { text: "Clip", mediaUrls: ["https://cdn.example/a.mp4"] },
+        { signal: controller.signal },
+      );
+      const rejection = expect(publishing).rejects.toThrow("caller cancelled");
+      await bodyStarted;
+      controller.abort(new Error("caller cancelled"));
+      await rejection;
+      await connectionClosed;
+      expect((calls.at(-1)?.init?.signal as AbortSignal).aborted).toBe(true);
+      expect(calls.some(({ url }) => url.endsWith("/ugcPosts"))).toBe(false);
+    } finally {
+      await new Promise<void>((resolve, reject) => provider.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
   it("does not share a LinkedIn video when any recipe has failed", async () => {
     const { calls, doFetch } = stubFetch([
-      registered("urn:v"),
+      registered("video-asset-1"),
       { status: 201, body: "" },
       { body: { status: "ALLOWED", recipes: [{ status: "AVAILABLE" }, { status: "FAILED" }] } },
     ]);
@@ -220,7 +415,7 @@ describe("publishing", () => {
     vi.useFakeTimers();
     try {
       const { calls, doFetch } = stubFetch([
-        registered("urn:v"),
+        registered("video-asset-1"),
         { status: 201, body: "" },
         { body: { status: "ALLOWED", recipes: [{ status: "AVAILABLE" }, { status: "PROCESSING" }] } },
         { body: { status: "ALLOWED", recipes: [{ status: "AVAILABLE" }, { status: "AVAILABLE" }] } },
@@ -233,10 +428,10 @@ describe("publishing", () => {
       await vi.runAllTimersAsync();
       await publishing;
       expect(calls.map((call) => call.url)).toEqual([
-        "https://api.linkedin.com/v2/assets?action=registerUpload",
-        "https://api.linkedin.com/mediaUpload/urn:v",
-        "https://api.linkedin.com/v2/assets/urn%3Av?fields=status,recipes",
-        "https://api.linkedin.com/v2/assets/urn%3Av?fields=status,recipes",
+        "https://api.linkedin.com/rest/assets?action=registerUpload",
+        "https://api.linkedin.com/mediaUpload/video-asset-1",
+        "https://api.linkedin.com/rest/assets/video-asset-1?fields=mediaArtifacts,recipes,id",
+        "https://api.linkedin.com/rest/assets/video-asset-1?fields=mediaArtifacts,recipes,id",
         "https://api.linkedin.com/v2/ugcPosts",
       ]);
     } finally {
@@ -248,7 +443,7 @@ describe("publishing", () => {
     vi.useFakeTimers();
     try {
       const { calls, doFetch } = stubFetch([
-        registered("urn:v"),
+        registered("video-asset-1"),
         { status: 201, body: "" },
         ...Array.from({ length: 12 }, () => ({ body: { status: "ALLOWED", recipes: [{ status: "PROCESSING" }] } })),
         { body: { status: "ALLOWED", recipes: [{ status: "AVAILABLE" }] } },
@@ -260,7 +455,7 @@ describe("publishing", () => {
       });
       await vi.runAllTimersAsync();
       await publishing;
-      expect(calls.filter(({ url }) => url.includes("/v2/assets/"))).toHaveLength(13);
+      expect(calls.filter(({ url }) => url.includes("/rest/assets/"))).toHaveLength(13);
       expect(calls.at(-1)?.url).toBe("https://api.linkedin.com/v2/ugcPosts");
     } finally {
       vi.useRealTimers();
@@ -269,7 +464,7 @@ describe("publishing", () => {
 
   it.each(["BLOCKED", "ABANDONED"])("does not share a LinkedIn asset whose serving status is %s", async (status) => {
     const { calls, doFetch } = stubFetch([
-      registered("urn:v"),
+      registered("video-asset-1"),
       { status: 201, body: "" },
       { body: { status, recipes: [{ status: "AVAILABLE" }] } },
     ]);
@@ -280,11 +475,11 @@ describe("publishing", () => {
     expect(calls).toHaveLength(3);
   });
 
-  it.each([{ recipes: [] }, { recipes: [{ status: "PROCESSING" }] }])("bounds readiness checks even when the asset is allowed (%j)", async ({ recipes }) => {
+  it.each([{ recipes: [] }, { recipes: [{ status: "PROCESSING" }] }])("bounds readiness checks within the shared deadline (%j)", async ({ recipes }) => {
     vi.useFakeTimers();
     try {
       const { calls, doFetch } = stubFetch([
-        registered("urn:v"),
+        registered("video-asset-1"),
         { status: 201, body: "" },
         ...Array.from({ length: 30 }, () => ({ body: { status: "ALLOWED", recipes } })),
       ]);
@@ -295,8 +490,9 @@ describe("publishing", () => {
       const outcome = publishing.then((result) => result, (error: unknown) => error);
       await vi.runAllTimersAsync();
       expect(await outcome).toBeInstanceOf(Error);
-      expect(await outcome).toMatchObject({ message: expect.stringMatching(/did not become ready/) });
-      expect(calls).toHaveLength(32);
+      expect(await outcome).toMatchObject({ message: expect.stringMatching(/media preparation exceeded its 240000 ms deadline/) });
+      expect(calls.filter(({ url }) => url.includes("/rest/assets/")).length).toBeGreaterThan(1);
+      expect(calls.filter(({ url }) => url.includes("/rest/assets/")).length).toBeLessThan(30);
       expect(calls.some(({ url }) => url.endsWith("/ugcPosts"))).toBe(false);
     } finally {
       vi.useRealTimers();
@@ -305,13 +501,30 @@ describe("publishing", () => {
 
   it("never sends the LinkedIn token to another host, or posts after a failed upload", async () => {
     for (const url of ["https://evil.example/upload", "http://api.linkedin.com/upload", "https://evillinkedin.com/upload"]) {
-      const { calls, doFetch } = stubFetch([registered("urn:a", url)]);
+      const { calls, doFetch } = stubFetch([registered("asset-a", url)]);
       await expect(createAdapters({ env, fetch: doFetch, download: downloadAs("image/png") }).linkedin.publish(token, { text: "Hi", mediaUrls: ["https://cdn.example/a.png"] })).rejects.toThrow(/unexpected upload URL/);
       expect(calls).toHaveLength(1);
     }
-    const failed = stubFetch([registered("urn:a"), { status: 500, body: "nope" }]);
+    const failed = stubFetch([registered("asset-a"), { status: 500, body: "nope" }]);
     await expect(createAdapters({ env, fetch: failed.doFetch, download: downloadAs("image/png") }).linkedin.publish(token, { text: "Hi", mediaUrls: ["https://cdn.example/a.png"] })).rejects.toBeInstanceOf(PlatformApiError);
     expect(failed.calls).toHaveLength(2);
+  });
+
+  it("rejects LinkedIn asset values that are not media asset URNs", async () => {
+    const invalid = {
+      body: {
+        value: {
+          asset: "urn:li:digitalmediaAsset:bad/key",
+          uploadMechanism: { "com.linkedin.digitalmedia.uploading.MediaUploadHttpRequest": { uploadUrl: "https://api.linkedin.com/upload", headers: {} } },
+        },
+      },
+    };
+    const { calls, doFetch } = stubFetch([invalid]);
+    await expect(createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, {
+      text: "Clip",
+      mediaUrls: ["https://cdn.example/a.mp4"],
+    })).rejects.toThrow(/invalid media asset URN/);
+    expect(calls).toHaveLength(1);
   });
 
   it("rejects LinkedIn media of the wrong type before registering an upload", async () => {

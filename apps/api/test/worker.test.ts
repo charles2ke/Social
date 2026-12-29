@@ -49,6 +49,23 @@ describe("runWorkerTick", () => {
     expect(publish).not.toHaveBeenCalled();
   });
 
+  it("stops claiming further posts after shutdown while leaving the current post to finish", async () => {
+    const first = await scheduledPost({ platforms: ["LINKEDIN"], scheduledFor: new Date(Date.now() - 2_000) });
+    const second = await scheduledPost({ platforms: ["LINKEDIN"] });
+    const shutdown = new AbortController();
+    const publish = vi.fn(async () => {
+      shutdown.abort();
+      return published();
+    });
+
+    const result = await runWorkerTick({ prisma, publish, signal: shutdown.signal });
+
+    expect(result).toMatchObject({ claimed: 1, published: 1 });
+    expect(publish).toHaveBeenCalledOnce();
+    expect((await prisma.post.findUniqueOrThrow({ where: { id: first.id } })).status).toBe("PUBLISHED");
+    expect((await prisma.post.findUniqueOrThrow({ where: { id: second.id } })).status).toBe("SCHEDULED");
+  });
+
   it("requeues the post and records the failure when a platform rejects it", async () => {
     const post = await scheduledPost({ platforms: ["LINKEDIN"] });
     const publish = vi.fn(async () => {

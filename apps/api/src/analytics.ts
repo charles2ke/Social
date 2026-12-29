@@ -259,18 +259,22 @@ export type CaptureResult = {
 /** Older posts barely change, so polling them would only spend the platforms' API quota. */
 const TRACKED_DAYS = 30;
 const CAPTURE_CLAIM_LEASE_MS = 60_000;
+const CAPTURE_FETCH_TIMEOUT_MS = 30_000;
 
 /** Stores the current analytics of every recently published post; one platform failing never stops the others. */
 export async function captureSnapshots(options: {
   posts: Pick<PostRepository, "analyticsAttempts">;
   analytics: AnalyticsRepository;
   /** `accountId` is the account that published. Resolves to undefined when that account can't be used (disconnected, or unrecorded when live). */
-  fetchMetrics: (platform: PlatformId, externalPostId: string, accountId?: string) => Promise<Metrics | undefined>;
+  fetchMetrics: (platform: PlatformId, externalPostId: string, accountId?: string, signal?: AbortSignal) => Promise<Metrics | undefined>;
   /** Posts captured, or tried and failed, more recently than this are left alone. */
   minAgeMs: number;
+  /** Bounds a platform request and aborts its signal even if the request cannot be interrupted. */
+  fetchTimeoutMs?: number;
   now?: Date;
 }): Promise<CaptureResult> {
   const { posts, analytics, minAgeMs } = options;
+  const fetchTimeoutMs = options.fetchTimeoutMs ?? CAPTURE_FETCH_TIMEOUT_MS;
   const now = options.now ?? new Date();
   const recent = new Set((await analytics.attempted(new Date(now.getTime() - minAgeMs), now)).map(targetKey));
 
@@ -304,8 +308,18 @@ export async function captureSnapshots(options: {
         .catch(() => undefined);
     }, Math.max(1_000, Math.floor(CAPTURE_CLAIM_LEASE_MS / 3)));
     heartbeat.unref();
+    const controller = new AbortController();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
-      const metrics = await options.fetchMetrics(platform, externalPostId, accountId);
+      const request = options.fetchMetrics(platform, externalPostId, accountId, controller.signal);
+      const deadline = new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => {
+          const error = new Error(`Analytics request timed out after ${fetchTimeoutMs} ms`);
+          controller.abort(error);
+          reject(error);
+        }, fetchTimeoutMs);
+      });
+      const metrics = await Promise.race([request, deadline]);
       if (!metrics) {
         result.skipped++;
         continue;
@@ -324,6 +338,7 @@ export async function captureSnapshots(options: {
       // The post may be gone, or storage down; the other posts still get their turn.
       await analytics.addFailureClaimed(target, token, CAPTURE_CLAIM_LEASE_MS).catch(() => false);
     } finally {
+      if (timeout) clearTimeout(timeout);
       clearInterval(heartbeat);
       await analytics.releaseClaim(target, token).catch(() => {});
     }

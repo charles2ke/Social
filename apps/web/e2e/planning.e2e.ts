@@ -72,6 +72,23 @@ test("reschedules a post without replacing its current platforms with stale cale
   });
 });
 
+test("schedules a planned draft without restoring stale platforms", async ({ page, api }) => {
+  const text = uniqueText("Planned stale targets");
+  const draft = await post<Post & { platforms: string[] }>(api, "/drafts", { text, platforms: ["linkedin"] });
+  const scheduledFor = nextMonth(12).toISOString();
+  const planned = await post<Post>(api, `/drafts/${draft.id}`, { scheduledFor });
+  await page.route(`${apiOrigin}/posts`, (route) => route.fulfill({ json: [planned] }));
+  await page.goto("/posts");
+  const card = page.getByRole("article").filter({ hasText: text });
+  await expect(card).toContainText("LinkedIn");
+  await post(api, `/drafts/${draft.id}`, { platforms: ["facebook"] });
+  await card.getByRole("button", { name: "Schedule as planned" }).click();
+  await expect(page.getByRole("status")).toContainText("Queued for");
+  expect(await (await api.get(`/posts/${draft.id}`)).json()).toMatchObject({
+    status: "scheduled", platforms: ["facebook"], scheduledFor,
+  });
+});
+
 test("keeps a draft dropped on today late in the evening on today", async ({ page, api }) => {
   const draft = await post<Post>(api, "/drafts", { text: uniqueText("Late draft"), platforms: ["linkedin"] });
   // Yesterday, so the browser's clock is never ahead of the signed-in session's expiry.
@@ -356,6 +373,35 @@ test("charts a baseline-only platform at the start of the selected range", async
   const boundary = new Date(from);
   const boundaryLabel = boundary.toLocaleDateString(undefined, { month: "short", day: "numeric" });
   await expect(page.locator("svg circle title")).toHaveText(`LinkedIn, ${boundaryLabel}: 700`);
+});
+
+test("keeps the selected analytics filter when an older request resolves late", async ({ page }) => {
+  const now = new Date().toISOString();
+  await page.route(`${apiOrigin}/analytics/snapshots?*`, (route) => {
+    const platform = new URL(route.request().url()).searchParams.get("platform");
+    const snapshot = platform === "facebook"
+      ? { postId: "fresh", platform: "facebook", externalPostId: "fresh", text: "Fresh Facebook result", metrics: { likes: 2 }, capturedAt: now }
+      : { postId: "stale", platform: "linkedin", externalPostId: "stale", text: "Stale LinkedIn result", metrics: { likes: 1 }, capturedAt: now };
+    return route.fulfill({ json: [snapshot] });
+  });
+  await page.addInitScript(() => {
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const requestUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (requestUrl.includes("/analytics/snapshots?") && !new URL(requestUrl).searchParams.has("platform")) {
+        const response = await nativeFetch(input, { ...init, signal: undefined });
+        await new Promise((resolve) => window.setTimeout(resolve, 300));
+        return response;
+      }
+      return nativeFetch(input, init);
+    };
+  });
+
+  await page.goto("/analytics");
+  await page.getByLabel("Platform").selectOption("facebook");
+  await expect(page.getByRole("row", { name: /Fresh Facebook result/ })).toBeVisible();
+  await page.waitForTimeout(350);
+  await expect(page.getByRole("row", { name: /Stale LinkedIn result/ })).toHaveCount(0);
 });
 
 test("takes a snapshot of a published post", async ({ page, api }) => {

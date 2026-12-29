@@ -7,6 +7,7 @@ export type ConnectedAccount = {
   platform: PlatformId;
   name: string;
   externalId: string;
+  requiresReconnect: boolean;
   tokenExpiresAt?: string;
 };
 
@@ -45,6 +46,7 @@ export function createMemoryAccountRepository(): AccountRepository {
         platform,
         name: profile.name,
         externalId: profile.id,
+        requiresReconnect: false,
         tokenExpiresAt: token.expiresAt?.toISOString(),
       };
       accounts.set(id, account);
@@ -89,11 +91,12 @@ export async function createPrismaAccountRepository(options: { prisma?: PrismaCl
   const { getPrismaClient }: PrismaModule = await import("@social/db");
   const prisma = options.prisma ?? getPrismaClient();
 
-  const toAccount = (row: { id: string; platform: string; displayName: string; externalId: string; token?: { expiresAt: Date | null } | null }): ConnectedAccount => ({
+  const toAccount = (row: { id: string; platform: string; displayName: string; externalId: string; requiresReconnect: boolean; token?: { expiresAt: Date | null } | null }): ConnectedAccount => ({
     id: row.id,
     platform: toPlatformId(row.platform),
     name: row.displayName,
     externalId: row.externalId,
+    requiresReconnect: row.requiresReconnect,
     tokenExpiresAt: row.token?.expiresAt?.toISOString(),
   });
 
@@ -112,7 +115,9 @@ export async function createPrismaAccountRepository(options: { prisma?: PrismaCl
       const row = await prisma.account.findFirst({
         where: { platform: toEnum(platform), ...connected },
         include: { token: true },
-        orderBy: { createdAt: "asc" },
+        // A Page reauthorization can have a different id from the legacy user.
+        // Keep the old row for history, but resolve new publishes to the Page.
+        orderBy: platform === "facebook" ? [{ requiresReconnect: "asc" }, { createdAt: "asc" }] : { createdAt: "asc" },
       });
       return row ? toAccount(row) : undefined;
     },
@@ -132,6 +137,7 @@ export async function createPrismaAccountRepository(options: { prisma?: PrismaCl
         },
         update: {
           displayName: profile.name,
+          ...(platform === "facebook" ? { requiresReconnect: false } : {}),
           token: { upsert: { create: encrypted, update: encrypted } },
         },
         include: { token: true },

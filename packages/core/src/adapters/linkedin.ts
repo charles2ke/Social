@@ -4,6 +4,7 @@ import type { MediaAttachment, MediaKind } from "../types.js";
 import { maxDownloadBytes, requireExternalId, type AdapterContext, type PlatformSpec } from "./base.js";
 
 const API = "https://api.linkedin.com";
+const LINKEDIN_VERSION = "202611";
 
 const UPLOAD_MECHANISM = "com.linkedin.digitalmedia.uploading.MediaUploadHttpRequest";
 type RegisteredUpload = {
@@ -21,7 +22,78 @@ const FAILED_STATUSES = new Set(["FAILED", "PROCESSING_FAILED", "CLIENT_ERROR", 
 const BLOCKED_ASSET_STATUSES = new Set(["BLOCKED", "ABANDONED"]);
 const ASYNC_STATUS_ATTEMPTS = 30;
 const ASYNC_STATUS_DELAY_MS = 10_000;
+const MEDIA_PREPARATION_DEADLINE_MS = 4 * 60_000;
 const MAX_SINGLE_VIDEO_UPLOAD_BYTES = 200_000_000 - 1;
+const ASSET_URN = /^urn:li:digitalmediaAsset:([A-Za-z0-9_-]+)$/;
+
+function assetKey(asset: string): string {
+  const match = ASSET_URN.exec(asset);
+  if (!match) throw new Error("LinkedIn returned an invalid media asset URN");
+  return match[1]!;
+}
+
+function abortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new DOMException("The operation was aborted", "AbortError");
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError(signal);
+}
+
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
+  throwIfAborted(signal);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      reject(abortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function awaitWithSignal<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return pending;
+  if (signal.aborted) {
+    void pending.catch(() => undefined);
+    return Promise.reject(abortError(signal));
+  }
+  return new Promise((resolve, reject) => {
+    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    const onAbort = () => {
+      cleanup();
+      reject(abortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    pending.then(
+      (value) => { cleanup(); resolve(value); },
+      (error: unknown) => { cleanup(); reject(error); },
+    );
+    if (signal.aborted) onAbort();
+  });
+}
+
+function mediaPreparationContext(ctx: AdapterContext): { context: AdapterContext; finish: () => void } {
+  const deadline = new AbortController();
+  const timer = setTimeout(
+    () => deadline.abort(new Error(`LinkedIn media preparation exceeded its ${MEDIA_PREPARATION_DEADLINE_MS} ms deadline`)),
+    MEDIA_PREPARATION_DEADLINE_MS,
+  );
+  const signal = ctx.signal ? AbortSignal.any([ctx.signal, deadline.signal]) : deadline.signal;
+  const context: AdapterContext = {
+    ...ctx,
+    signal,
+    fetch: (url, init = {}) => awaitWithSignal(ctx.fetch(url, { ...init, signal }), signal),
+    download: (url, options) => awaitWithSignal(ctx.download(url, { ...options, signal }), signal),
+    request: (url, init = {}) => awaitWithSignal(ctx.request(url, { ...init, signal }), signal),
+  };
+  return { context, finish: () => clearTimeout(timer) };
+}
 
 const uploadableType: Record<MediaKind, RegExp> = {
   image: /^(image\/|application\/octet-stream|binary\/octet-stream)/i,
@@ -39,8 +111,10 @@ async function downloadAll(ctx: AdapterContext, media: MediaAttachment[]): Promi
   let remaining = maxDownloadBytes(ctx.env);
   const files: DownloadedMedia[] = [];
   for (const { url, kind } of media) {
+    throwIfAborted(ctx.signal);
     const maxBytes = kind === "video" ? Math.min(remaining, MAX_SINGLE_VIDEO_UPLOAD_BYTES) : remaining;
-    const file = await ctx.download(url, { maxBytes });
+    const file = await ctx.download(url, { maxBytes, signal: ctx.signal });
+    throwIfAborted(ctx.signal);
     if (file.contentType && !uploadableType[kind].test(file.contentType)) {
       throw new Error(`The media to upload is not ${kind === "image" ? "an image" : "a video"} (content-type ${file.contentType.slice(0, 100)})`);
     }
@@ -52,9 +126,9 @@ async function downloadAll(ctx: AdapterContext, media: MediaAttachment[]): Promi
 
 /** Registers an upload, sends the bytes and returns the asset URN to share. */
 async function uploadAsset(ctx: AdapterContext, owner: string, kind: MediaKind, file: DownloadedMedia): Promise<string> {
-  const registered = await ctx.request<RegisteredUpload>(`${API}/v2/assets?action=registerUpload`, {
+  const registered = await ctx.request<RegisteredUpload>(`${API}/rest/assets?action=registerUpload`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Restli-Protocol-Version": "2.0.0" },
+    headers: { "Content-Type": "application/json", "X-Restli-Protocol-Version": "2.0.0", "Linkedin-Version": LINKEDIN_VERSION },
     body: JSON.stringify({
       registerUploadRequest: {
         recipes: [`urn:li:digitalmediaRecipe:feedshare-${kind}`],
@@ -67,10 +141,13 @@ async function uploadAsset(ctx: AdapterContext, owner: string, kind: MediaKind, 
   const asset = registered.value?.asset;
   const upload = registered.value?.uploadMechanism?.[UPLOAD_MECHANISM];
   if (!asset || !upload?.uploadUrl) throw new Error("LinkedIn did not return an upload URL");
+  assetKey(asset);
   assertLinkedInUrl(upload.uploadUrl);
+  throwIfAborted(ctx.signal);
   const response = await ctx.fetch(upload.uploadUrl, {
     method: "PUT",
     redirect: "error",
+    signal: ctx.signal,
     headers: {
       "Content-Type": file.contentType ?? "application/octet-stream",
       ...upload.headers,
@@ -78,14 +155,28 @@ async function uploadAsset(ctx: AdapterContext, owner: string, kind: MediaKind, 
     },
     body: file.bytes,
   });
-  if (!response.ok) throw new PlatformApiError("linkedin", response.status, await response.text());
+  if (!response.ok) throw new PlatformApiError("linkedin", response.status, await awaitWithSignal(response.text(), ctx.signal));
+  // Upload responses are often empty; cancel rather than buffer any provider
+  // response body, which can otherwise keep the connection occupied.
+  if (response.body) {
+    try {
+      await awaitWithSignal(response.body.cancel(), ctx.signal);
+    } catch {
+      // The upload result remains successful if the response stream already closed.
+    }
+  }
   return asset;
 }
 
 /** Video recipes are asynchronous. Poll at a bounded cadence and never share a failed asset. */
 async function waitForAsset(ctx: AdapterContext, asset: string): Promise<void> {
+  const key = assetKey(asset);
   for (let attempt = 0; attempt < ASYNC_STATUS_ATTEMPTS; attempt++) {
-    const response = await ctx.request<AssetStatus>(`${API}/v2/assets/${encodeURIComponent(asset)}?fields=status,recipes`);
+    throwIfAborted(ctx.signal);
+    const response = await ctx.request<AssetStatus>(
+      `${API}/rest/assets/${encodeURIComponent(key)}?fields=mediaArtifacts,recipes,id`,
+      { headers: { "X-Restli-Protocol-Version": "2.0.0", "Linkedin-Version": LINKEDIN_VERSION } },
+    );
     const status = response.value ?? response;
     // The asset's ALLOWED flag controls serving; AVAILABLE belongs to its recipes.
     const assetStatus = status.status?.toUpperCase();
@@ -98,7 +189,7 @@ async function waitForAsset(ctx: AdapterContext, asset: string): Promise<void> {
     }
     if ((!assetStatus || assetStatus === "ALLOWED") && statuses.length && statuses.every((value) => READY_STATUSES.has(value))) return;
     if (attempt + 1 < ASYNC_STATUS_ATTEMPTS) {
-      await new Promise((resolve) => setTimeout(resolve, ASYNC_STATUS_DELAY_MS));
+      await delay(ASYNC_STATUS_DELAY_MS, ctx.signal);
     }
   }
   throw new Error(`LinkedIn media asset ${asset} did not become ready after bounded processing checks`);
@@ -125,16 +216,27 @@ export const linkedinSpec: PlatformSpec = {
   },
   async publish(ctx, post) {
     const author = `urn:li:person:${requireExternalId(ctx)}`;
-    const files = await downloadAll(ctx, post.media);
     const assets: Record<string, unknown>[] = [];
-    for (const [index, { kind, altText }] of post.media.entries()) {
-      const media = await uploadAsset(ctx, author, kind, files[index]!);
-      if (kind === "video") await waitForAsset(ctx, media);
-      assets.push({ status: "READY", media, ...(altText ? { description: { text: altText } } : {}) });
+    const preparation = mediaPreparationContext(ctx);
+    try {
+      const { context } = preparation;
+      const files = await downloadAll(context, post.media);
+      for (const [index, { kind, altText }] of post.media.entries()) {
+        const media = await uploadAsset(context, author, kind, files[index]!);
+        if (kind === "video") await waitForAsset(context, media);
+        assets.push({ status: "READY", media, ...(altText ? { description: { text: altText } } : {}) });
+      }
+      throwIfAborted(context.signal);
+    } finally {
+      preparation.finish();
     }
+    throwIfAborted(ctx.signal);
     const created = await ctx.request<{ id: string }>(`${API}/v2/ugcPosts`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Restli-Protocol-Version": "2.0.0" },
+      // Once UGC creation starts an abort could leave the result unknown and
+      // make a retry duplicate the post. The preparation deadline ends first.
+      signal: null,
       body: JSON.stringify({
         author,
         lifecycleState: "PUBLISHED",

@@ -148,6 +148,73 @@ test("refreshes the membership approval policy on focus and periodically", async
   await expect(page.getByRole("button", { name: "Publish now" })).toBeVisible();
 });
 
+test("saves an override-only draft and restores the override", async ({ page }) => {
+  await page.goto("/");
+  await choosePlatforms(page, ["LinkedIn"]);
+  await page.getByRole("button", { name: "Customize LinkedIn" }).click();
+  const override = uniqueText("LinkedIn-only caption");
+  await page.getByLabel("LinkedIn text").fill(override);
+  await page.getByRole("button", { name: "Save draft" }).click();
+
+  await expect(page.getByRole("status")).toContainText("Draft saved.");
+  await expect(page).toHaveURL(/\?post=/);
+  await page.reload();
+  await expect(page.getByLabel("LinkedIn text")).toHaveValue(override);
+  await expect(page.getByLabel("Post text")).toHaveValue("");
+});
+
+test("does not save or submit using an override for an unselected platform", async ({ page }) => {
+  await page.goto("/");
+  await choosePlatforms(page, ["LinkedIn"]);
+  await page.getByRole("button", { name: "Customize LinkedIn" }).click();
+  await page.getByLabel("LinkedIn text").fill("Remembered text");
+  await choosePlatforms(page, ["Facebook"]);
+
+  await page.getByRole("button", { name: "Save draft" }).click();
+  await expect(page.getByRole("status")).toContainText("before saving");
+  await expect(page).not.toHaveURL(/\?post=/);
+  await page.getByRole("button", { name: "Publish now" }).click();
+  await expect(page.getByRole("status")).toContainText("Write something, attach media, or customize text");
+  await expect(page).not.toHaveURL(/\?post=/);
+});
+
+test("recognizes approval granted after loading a pending post", async ({ page, api }) => {
+  const memberResponse = await api.post("/members", { data: { name: uniqueText("Reviewer"), role: "reviewer" } });
+  expect(memberResponse.status()).toBe(201);
+  const { member, token } = await memberResponse.json() as { member: { id: string }; token: string };
+  try {
+    const text = uniqueText("Approval race");
+    const created = await api.post("/drafts", { data: { text, platforms: ["linkedin"] } });
+    expect(created.status()).toBe(201);
+    const { id } = await created.json() as { id: string };
+    const submit = await api.post(`/posts/${id}/submit`, { data: {} });
+    expect(submit.status()).toBe(200);
+    const pending = await submit.json() as { approval: { submissionId: string; at: string } };
+
+    await page.goto(`/?post=${id}`);
+    await expect(page.getByLabel("Post text")).toHaveValue(text);
+    await expect(page.getByRole("region", { name: "Editing a saved post" })).toContainText("Awaiting approval");
+    const review = await api.post(`/posts/${id}/review`, {
+      headers: { Authorization: ["Bearer", token].join(" ") },
+      data: { decision: "approve", submissionId: pending.approval.submissionId, submittedAt: pending.approval.at },
+    });
+    expect(review.status()).toBe(200);
+
+    let submitRequests = 0;
+    page.on("request", (request) => {
+      if (request.url() === `${apiOrigin}/posts/${id}/submit` && request.method() === "POST") submitRequests += 1;
+    });
+    await page.getByRole("button", { name: "Submit for approval" }).click();
+    await expect(page.getByRole("status")).toContainText("Already approved.");
+    await expect(page.getByRole("region", { name: "Editing a saved post" })).toContainText("Approved");
+    await expect(page.getByRole("button", { name: "Publish now" })).toBeVisible();
+    expect(submitRequests).toBe(0);
+    expect(await (await api.get(`/posts/${id}`)).json()).toMatchObject({ approval: { status: "approved" } });
+  } finally {
+    expect((await api.post(`/members/${member.id}/remove`, { data: {} })).ok()).toBeTruthy();
+  }
+});
+
 test("customizes the text per platform and holds back text over a platform's limit", async ({ page }) => {
   const label = uniqueText("Long form");
   const long = `${label} ${"x".repeat(3000)}`;

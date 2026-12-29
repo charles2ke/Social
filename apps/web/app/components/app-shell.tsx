@@ -5,6 +5,7 @@ import { useState } from "react";
 import { CalendarIcon, ChartIcon, HomeIcon, ListIcon, MenuIcon, SetupIcon, UsersIcon } from "../icons";
 import { SessionGate, useSession } from "./session-gate";
 import { ThemeToggle } from "./theme";
+import { ConnectionWarning } from "./connection-warning";
 import { useViewerSource, ViewerContext } from "./viewer";
 
 const links = [
@@ -28,7 +29,7 @@ export function AppShell({ children }: Readonly<{ children: React.ReactNode }>) 
 
   const nav = (
     <nav className="flex flex-col gap-1" aria-label="Primary">
-      {links.filter((link) => !link.adminOnly || viewer.role === "admin").map(({ href, segment, label, description, Icon }) => {
+      {links.filter((link) => !link.adminOnly || (viewer.resolved && viewer.role === "admin")).map(({ href, segment, label, description, Icon }) => {
         const active = current === segment;
         return (
           <Link
@@ -71,7 +72,7 @@ export function AppShell({ children }: Readonly<{ children: React.ReactNode }>) 
           </Link>
           <span className="badge hidden sm:inline-flex">Self-hosted</span>
           <div className="ml-auto flex items-center gap-2">
-            {state.kind === "signed-in" && viewer.role !== "admin" ? (
+            {state.kind === "signed-in" && viewer.resolved && viewer.role !== "admin" ? (
               <span className="badge">
                 {viewer.name} · {viewer.role}
               </span>
@@ -100,7 +101,10 @@ export function AppShell({ children }: Readonly<{ children: React.ReactNode }>) 
             {nav}
           </div>
           <ViewerContext.Provider value={viewerSource}>
-            <SessionGate session={session}>{children}</SessionGate>
+            <SessionGate session={session}>
+              <ConnectionWarning refreshKey={current ?? "/"} enabled={state.kind === "signed-in" || state.kind === "open"} />
+              {children}
+            </SessionGate>
           </ViewerContext.Provider>
         </div>
       </div>

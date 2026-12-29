@@ -30,3 +30,24 @@ test("reports a failed connection that the API sends back", async ({ page }) => 
   await expect(page.getByRole("status")).toHaveText("Connecting LinkedIn failed: linkedin denied the authorization request");
   await expect(page).toHaveURL(/\/setup$/);
 });
+
+test("warns before publishing from composer and posts, and clears after a Page upgrade", async ({ page }) => {
+  let upgraded = false;
+  await page.route("**/accounts", (route) => route.fulfill({
+    json: [
+      { id: "legacy", platform: "facebook", name: "Old user", requiresReconnect: true },
+      ...(upgraded ? [{ id: "page", platform: "facebook", name: "Page", requiresReconnect: false }] : []),
+    ],
+  }));
+  await page.goto("/");
+  const warning = page.getByRole("status", { name: "Facebook connection warning" });
+  await expect(warning).toContainText("before publishing, including photos and videos");
+  await page.getByRole("navigation", { name: "Primary" }).getByRole("link", { name: "Posts", exact: false }).first().click();
+  await expect(page).toHaveURL(/\/posts$/);
+  await expect(warning).toBeVisible();
+  await warning.getByRole("link", { name: "Reconnect Facebook in Setup" }).click();
+  await expect(page).toHaveURL(/\/setup$/);
+  upgraded = true;
+  await page.goto("/");
+  await expect(warning).toHaveCount(0);
+});

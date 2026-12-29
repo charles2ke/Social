@@ -214,6 +214,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   // read and bulk creation with membership writes in this API instance too.
   let membershipPolicy = Promise.resolve();
   const withMembershipPolicy = async <T>(work: () => Promise<T>): Promise<T> => {
+    if (posts.policyLock && posts.policyLock === members.policyLock) return work();
     const previous = membershipPolicy;
     let release = () => {};
     membershipPolicy = new Promise<void>((resolve) => { release = resolve; });
@@ -427,13 +428,13 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   app.post("/schedule", async (request, reply) => {
     const body = asBody(request.body);
     const { platforms, scheduledFor, id } = body;
-    const platformError = validatePlatforms(platforms);
-    if (platformError) return reply.code(400).send({ error: platformError });
-    const targets = platforms as PlatformId[];
+    if (id === undefined || platforms !== undefined) {
+      const platformError = validatePlatforms(platforms);
+      if (platformError) return reply.code(400).send({ error: platformError });
+    }
     const when = new Date(typeof scheduledFor === "string" ? scheduledFor : "");
     if (Number.isNaN(when.getTime())) return reply.code(400).send({ error: "scheduledFor must be an ISO 8601 date-time" });
-    // Text or media left out of the body keep their stored values, so
-    // `{ id, platforms, scheduledFor }` queues a saved draft as it is.
+    // Fields left out of the body keep their stored values for a saved post.
     const changes = resolveChanges(body, { allowNoPlatforms: false });
     if (changes instanceof Error) return reply.code(400).send({ error: changes.message });
 
@@ -448,6 +449,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       return reply.code(201).send(scheduled);
     }
     if (typeof body.text !== "string") return reply.code(400).send({ error: "text is required" });
+    const targets = platforms as PlatformId[];
     const text = body.text;
     const textError = textLimitError(targets, text, changes.platformOverrides);
     if (textError) return reply.code(400).send({ error: textError });
@@ -648,25 +650,32 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     });
   });
 
-  let capture: Promise<CaptureResult> | undefined;
-  /** One capture at a time: a request arriving during one gets that one's result. */
-  const captureOnce = (minAgeMs: number) =>
-    (capture ??= captureSnapshots({
+  let capture: { minAgeMs: number; promise: Promise<CaptureResult> } | undefined;
+  /** Share a capture only when its age policy is at least as permissive as requested. */
+  const captureOnce = (minAgeMs: number): Promise<CaptureResult> => {
+    if (capture) {
+      if (capture.minAgeMs <= minAgeMs) return capture.promise;
+      return capture.promise.then(() => captureOnce(minAgeMs), () => captureOnce(minAgeMs));
+    }
+    const active = { minAgeMs, promise: captureSnapshots({
       posts,
       analytics,
       minAgeMs,
-      fetchMetrics: async (platform, platformPostId, accountId) => {
+      fetchMetrics: async (platform, platformPostId, accountId, signal) => {
         const account = accountId ? await accounts.get(accountId) : undefined;
         if (accountId && (!account || account.platform !== platform)) return undefined;
         if (!account && !config.mockMode) return undefined;
         const token = account
           ? await authorizedToken(accounts, account, (stored) => adapters[platform].refreshToken(stored))
           : { accessToken: "mock", externalId: `mock-${platform}` };
-        return adapters[platform].getAnalytics(token, { platformPostId });
+        return adapters[platform].getAnalytics(token, { platformPostId }, { signal });
       },
     }).finally(() => {
-      capture = undefined;
-    }));
+      if (capture === active) capture = undefined;
+    }) };
+    capture = active;
+    return active.promise;
+  };
   if (config.analyticsIntervalMs) {
     // Checked more often than captured, so a restart never postpones a snapshot by a whole interval.
     const timer = setInterval(() => {

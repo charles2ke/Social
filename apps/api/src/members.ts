@@ -7,6 +7,8 @@ export type MemberRole = (typeof memberRoles)[number];
 export type Member = { id: string; name: string; role: MemberRole; createdAt: string };
 
 export interface MemberRepository {
+  /** Shared identity for repositories synchronized by the same database. */
+  readonly policyLock?: object;
   /** Oldest first. */
   list(): Promise<Member[]>;
   get(id: string): Promise<Member | undefined>;
@@ -64,6 +66,7 @@ export async function createPrismaMemberRepository(options: { prisma?: PrismaCli
   });
   const hasCode = (error: unknown, code: string) => typeof error === "object" && error !== null && (error as { code?: unknown }).code === code;
   return {
+    policyLock: prisma,
     async list() {
       return (await prisma.member.findMany({ orderBy: { createdAt: "asc" } })).map(toMember);
     },

@@ -4,6 +4,7 @@ import { Snippet } from "../components/snippet";
 import { useViewer } from "../components/viewer";
 import { PlusIcon, TrashIcon } from "../icons";
 import { callApi, errorMessage, formatDate } from "../posts";
+import { sessionToken } from "../session";
 
 type Role = "editor" | "reviewer";
 type Member = { id: string; name: string; role: Role; createdAt: string };
@@ -14,6 +15,12 @@ const roles: { id: Role; label: string; description: string }[] = [
 ];
 
 export default function TeamPage() {
+  const { viewer } = useViewer();
+  if (!viewer.resolved || viewer.role !== "admin") return <main className="card text-sm">Only the admin can manage the team.</main>;
+  return <TeamAdmin key={sessionToken()} />;
+}
+
+function TeamAdmin() {
   const { viewer, refresh: refreshViewer } = useViewer();
   const [members, setMembers] = useState<Member[] | undefined>(undefined);
   const [name, setName] = useState("");
@@ -22,7 +29,6 @@ export default function TeamPage() {
   const [added, setAdded] = useState<{ id: string; name: string; token: string } | undefined>(undefined);
   const [error, setError] = useState<string | undefined>(undefined);
   const [busy, setBusy] = useState(false);
-  const isAdmin = viewer.role === "admin";
 
   const load = useCallback(async () => {
     try {
@@ -33,8 +39,8 @@ export default function TeamPage() {
   }, []);
 
   useEffect(() => {
-    if (isAdmin) void load();
-  }, [isAdmin, load]);
+    void load();
+  }, [load]);
 
   const run = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -51,8 +57,10 @@ export default function TeamPage() {
 
   const add = (event: FormEvent) => {
     event.preventDefault();
+    const session = sessionToken();
     void run(async () => {
       const { member, token } = await callApi<{ member: Member; token: string }>("/members", { body: { name: name.trim(), role } });
+      if (sessionToken() !== session) return;
       setAdded({ id: member.id, name: member.name, token });
       setName("");
     });
@@ -65,8 +73,6 @@ export default function TeamPage() {
       if (added?.id === member.id) setAdded(undefined);
     });
   };
-
-  if (!isAdmin) return <main className="card text-sm">Only the admin can manage the team.</main>;
 
   return (
     <main className="space-y-6">

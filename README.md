@@ -254,7 +254,7 @@ clients are unit-tested without network access.
 
 | Platform | Publishing | Media | Analytics | Notes |
 | --- | --- | --- | --- | --- |
-| Facebook | Page feed, `/photos` or `/videos` | up to 10 images *or* 1 video | Post insights + like/comment counts (videos: counts only) | Long-lived tokens are exchanged, not refreshed. [Meta apps](https://developers.facebook.com/docs/) |
+| Facebook | Page feed, `/photos` or `/videos` | up to 10 images *or* 1 video | Post insights + like/comment counts (videos: counts only) | Publishing uses a Page access token; older connections are paused until reconnected. Long-lived tokens are exchanged, not refreshed. [Meta apps](https://developers.facebook.com/docs/) |
 | Instagram | Media container + `media_publish` | image/video, up to 10, required | Media insights + counts | Requires media — the API has no text-only post. Needs a Business/Creator account |
 | LinkedIn | `ugcPosts` share | up to 9 images *or* 1 video | Social actions (likes/comments) | Refreshable member tokens. [LinkedIn apps](https://www.linkedin.com/developers/) |
 | WhatsApp | Cloud API text message | — | — | Messages opted-in `WHATSAPP_RECIPIENTS`; the [Cloud API](https://developers.facebook.com/docs/whatsapp/cloud-api) has no broadcast post |
@@ -263,18 +263,39 @@ clients are unit-tested without network access.
 | Strava | `POST /api/v3/activities` | — | — | Strava has no feed post type, so a post becomes an activity |
 | Snapchat, Substack | Not supported | — | — | No public API for publishing organic content; both raise `UnsupportedOperation` |
 
+#### Upgrading existing Facebook connections
+
+Apply database migrations before deploying the updated API. Existing Facebook
+connections with stored tokens are conservatively marked `requiresReconnect`;
+other providers are not marked. The dashboard warns on every page before
+publishing, including media. An admin must use **Setup → Reconnect Facebook**
+to authorize a managed Page and store its Page access token. Set
+`FACEBOOK_PAGE_ID` to select a particular managed Page. If its ID differs from
+the old user identity, the new ready Page takes precedence; old account rows
+and publish history are retained. Historical attempts pinned to the old
+identity stay blocked rather than silently publishing as a different account.
+Reconnect or token refresh does not migrate historical account ownership.
+The reconnect requirement only blocks publishing; historical analytics may
+still use the stored credentials for their original account.
+
 Facebook and LinkedIn posts carry native media. Facebook fetches each file
 from its URL: one image goes to `/photos`, several are uploaded unpublished
 and attached to one feed post, and a video goes to `/videos`. LinkedIn does
 not fetch URLs, so the API downloads each file and uploads it through
 `registerUpload` before creating the share. Facebook connection resolves the
 selected Page and stores its Page access token for subsequent Page API calls.
-LinkedIn requests synchronous image uploads and boundedly checks asynchronous
-video processing for up to about five minutes before creating the share. The
-current single-request video upload path is limited to files smaller than
-200 MB; larger files need LinkedIn's multipart upload flow. If an upload or
-processing step fails, the post is reported as failed for that platform instead
-of going out without its media.
+LinkedIn requests synchronous image uploads and checks asynchronous video
+processing under one four-minute deadline spanning downloads, registration,
+uploads and response bodies for all attachments. The current single-request
+video upload path is limited to files smaller than 200 MB; larger files need
+LinkedIn's multipart upload flow. If an upload or processing step fails, the
+post is reported as failed for that platform instead of going out without its
+media. Asset registration and processing checks use LinkedIn's versioned REST
+Assets API. The API drains active requests for up to six minutes; Docker gives
+the API and worker seven minutes before its stop grace expires. The API's
+six-minute deadline is a force-exit ceiling, not a guarantee that every
+provider request completed; an interrupted UGC-create attempt remains
+unconfirmed and must be reconciled rather than retried blindly.
 
 ### Connecting an account
 
@@ -486,7 +507,7 @@ awaiting approval, with `scheduled_for` as their planned time.
 
 | Route | Purpose |
 | --- | --- |
-| `POST /schedule` | Queue `{ text, media, platforms, platformOverrides?, scheduledFor }`, or `{ id, platforms, scheduledFor }` for a saved draft, scheduled or failed post — text, media or overrides left out keep their saved values |
+| `POST /schedule` | Queue `{ text, media, platforms, platformOverrides?, scheduledFor }`, or `{ id, scheduledFor }` for a saved draft, scheduled or failed post — fields left out keep their saved values |
 | `GET /posts?status=scheduled` | List posts, optionally filtered by status |
 | `GET /posts/:id` | A post with its per-platform publish attempts and last error |
 | `POST /posts/:id/publish` | Publish a draft, scheduled or failed post now instead of waiting (409 once it is publishing, published or cancelled) |

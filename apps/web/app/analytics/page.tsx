@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useViewer } from "../components/viewer";
 import { PlatformIcon, RefreshIcon } from "../icons";
 import { platformMeta, publishablePlatformIds } from "../platforms";
@@ -100,29 +100,36 @@ export default function AnalyticsPage() {
   const [snapshots, setSnapshots] = useState<Snapshot[] | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | undefined>(undefined);
+  const loadId = useRef(0);
 
   const from = useMemo(() => new Date(Date.now() - days * DAY_MS).toISOString(), [days]);
   const query = useCallback(
     (includeBaseline = false) => new URLSearchParams({ from, ...(includeBaseline ? { includeBaseline: "true" } : {}), ...(platform ? { platform } : {}) }).toString(),
     [from, platform],
   );
+  const queryRef = useRef(query);
+  queryRef.current = query;
 
   const load = useCallback(
     async (signal?: AbortSignal) => {
+      const requestId = ++loadId.current;
       try {
-        setSnapshots(await callApi<Snapshot[]>(`/analytics/snapshots?${query(true)}`, { signal }));
+        const result = await callApi<Snapshot[]>(`/analytics/snapshots?${queryRef.current(true)}`, { signal });
+        if (requestId === loadId.current && !signal?.aborted) setSnapshots(result);
       } catch (error) {
-        if (!signal?.aborted && !(error instanceof ApiError && error.status === 401)) setNotice({ message: errorMessage(error), tone: "error" });
+        if (requestId === loadId.current && !signal?.aborted && !(error instanceof ApiError && error.status === 401)) {
+          setNotice({ message: errorMessage(error), tone: "error" });
+        }
       }
     },
-    [query],
+    [],
   );
 
   useEffect(() => {
     const controller = new AbortController();
     void load(controller.signal);
     return () => controller.abort();
-  }, [load]);
+  }, [load, query]);
 
   const fromTime = Date.parse(from);
   const visibleSnapshots = useMemo(() => (snapshots ?? []).filter((snapshot) => Date.parse(snapshot.capturedAt) >= fromTime), [snapshots, fromTime]);

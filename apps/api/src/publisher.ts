@@ -16,17 +16,33 @@ export type Publisher = {
 export function createPublisher(repository: AccountRepository, options: { mockMode: boolean }): Publisher {
   const accountFor = (platform: PlatformId) => repository.findByPlatform(platform);
 
-  const tokenFor = async (platform: PlatformId, accountId?: string | null): Promise<TokenSet> => {
+  const resolveAccount = async (platform: PlatformId, accountId?: string | null) => {
     const account = accountId === undefined ? await accountFor(platform) : accountId === null ? undefined : await repository.get(accountId);
     if (accountId && (!account || account.platform !== platform)) throw new ConfigurationError(platform, "the connected account that owns this publish attempt");
+    return account;
+  };
+
+  const tokenForAccount = async (platform: PlatformId, account: ConnectedAccount | undefined): Promise<TokenSet> => {
     if (account) return authorizedToken(repository, account, (token) => adapters[platform].refreshToken(token));
     if (options.mockMode) return { accessToken: "mock", externalId: `mock-${platform}` };
     throw new ConfigurationError(platform, `a connected account — visit /api/oauth/${platform}/start`);
   };
 
+  const tokenFor = async (platform: PlatformId, accountId?: string | null): Promise<TokenSet> =>
+    tokenForAccount(platform, await resolveAccount(platform, accountId));
+
   return {
     accountFor,
     tokenFor,
-    publish: async (platform, draft, accountId) => adapters[platform].publish(await tokenFor(platform, accountId), draft),
+    publish: async (platform, draft, accountId) => {
+      const account = await resolveAccount(platform, accountId);
+      if (platform === "facebook" && account?.requiresReconnect) {
+        throw new ConfigurationError(
+          platform,
+          "reconnect this Facebook Page in Setup to upgrade its stored credentials before publishing",
+        );
+      }
+      return adapters[platform].publish(await tokenForAccount(platform, account), draft);
+    },
   };
 }

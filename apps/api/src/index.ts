@@ -1,4 +1,5 @@
 import { buildApp } from "./app.js";
+import { redactSecrets } from "@social/core";
 import { createAccountRepository } from "./accounts.js";
 import { createAnalyticsRepository } from "./analytics.js";
 import { loadConfig, type ApiConfig } from "./config.js";
@@ -38,25 +39,35 @@ const app = await buildApp({
 });
 
 let shuttingDown = false;
+const SHUTDOWN_TIMEOUT_MS = 6 * 60_000;
 /** Close the server and the database pool so a rolling deploy drains instead of dropping requests. */
 async function shutdown(signal: string) {
   // A terminal and a process wrapper can both deliver the same Ctrl+C; drain once.
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(JSON.stringify({ level: "info", msg: "shutting down", signal }));
-  setTimeout(() => {
+  const timeout = setTimeout(() => {
     console.error(JSON.stringify({ level: "error", msg: "shutdown timed out" }));
     process.exit(1);
-  }, 10_000).unref();
+  }, SHUTDOWN_TIMEOUT_MS).unref();
+  let succeeded = true;
   try {
     await app.close();
-    if (usesDatabase) {
+  } catch (error) {
+    succeeded = false;
+    console.error(JSON.stringify({ level: "error", msg: "server shutdown failed", error: redactSecrets(error instanceof Error ? error.message : String(error)) }));
+  }
+  if (usesDatabase) {
+    try {
       const { disconnectPrismaClient } = await import("@social/db");
       await disconnectPrismaClient();
+    } catch (error) {
+      succeeded = false;
+      console.error(JSON.stringify({ level: "error", msg: "database shutdown failed", error: redactSecrets(error instanceof Error ? error.message : String(error)) }));
     }
-  } finally {
-    process.exit(0);
   }
+  process.exitCode = succeeded ? 0 : 1;
+  if (succeeded) clearTimeout(timeout);
 }
 for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => void shutdown(signal));
 

@@ -19,6 +19,11 @@ export function sessionToken(): string | undefined {
   } catch {
     // Unreadable storage counts as signed out.
   }
+  try {
+    window.sessionStorage.removeItem(key);
+  } catch {
+    // Storage can be unavailable.
+  }
   return undefined;
 }
 

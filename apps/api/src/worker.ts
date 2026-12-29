@@ -20,6 +20,7 @@ export type WorkerTickResult = { claimed: number; published: number; failed: num
 export type WorkerOptions = {
   prisma: PrismaClient;
   publish: PublishFn;
+  signal?: AbortSignal;
   /** Resolves the connected account id recorded on each attempt row. */
   accountIdFor?: (platform: PlatformId) => Promise<string | undefined>;
   workerId?: string;
@@ -46,7 +47,7 @@ export async function runWorkerTick(options: WorkerOptions): Promise<WorkerTickR
   let published = 0;
   let failed = 0;
 
-  while (claimed < (options.batchSize ?? 5)) {
+  while (claimed < (options.batchSize ?? 5) && !options.signal?.aborted) {
     const [post] = await claimDuePosts(prisma, workerId, { limit: 1, now: clock(), dueBefore: now, excludeIds: processed, claimTimeoutMs });
     if (!post) break;
     processed.push(post.id);
@@ -93,14 +94,19 @@ export async function startWorker(): Promise<void> {
 
   let stopping = false;
   let inFlight: Promise<unknown> = Promise.resolve();
+  const shutdown = new AbortController();
   const stop = async () => {
     if (stopping) return;
     stopping = true;
-    // Let the current tick finish so claimed posts are completed rather than
-    // left for the reaper.
-    await inFlight;
-    await prisma.$disconnect();
-    process.exit(0);
+    // Let the current post finish safely, but do not claim more work.
+    shutdown.abort();
+    try {
+      await inFlight;
+      await prisma.$disconnect();
+    } catch (error) {
+      console.error(JSON.stringify({ level: "error", msg: "scheduler shutdown failed", workerId, error: redactSecrets(error instanceof Error ? error.message : String(error)) }));
+      process.exitCode = 1;
+    }
   };
   process.on("SIGTERM", () => void stop());
   process.on("SIGINT", () => void stop());
@@ -111,6 +117,7 @@ export async function startWorker(): Promise<void> {
       prisma,
       workerId,
       publish: publisher.publish,
+      signal: shutdown.signal,
       accountIdFor: async (platform) => (await publisher.accountFor(platform))?.id,
       batchSize,
     })

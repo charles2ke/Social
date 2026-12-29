@@ -32,9 +32,34 @@ describe("captureSnapshots", () => {
     expect(await analytics.list({ from: new Date(0), to: new Date() })).toEqual([]);
     vi.advanceTimersByTime(HOUR + 1);
     expect(await capture()).toEqual({ captured: 1, skipped: 0, failed: [] });
-    expect(fetchMetrics).toHaveBeenLastCalledWith("linkedin", "1", "acc-1");
+    expect(fetchMetrics).toHaveBeenLastCalledWith("linkedin", "1", "acc-1", expect.any(AbortSignal));
     expect((await analytics.list({ from: new Date(0), to: new Date() }))[0]).not.toHaveProperty("accountId");
     expect(posts.analyticsAttempts).toHaveBeenLastCalledWith(new Date(Date.now() - 30 * 24 * HOUR));
+  });
+
+  it("aborts a platform request at its deadline and releases its claim", async () => {
+    const analytics = createMemoryAnalyticsRepository();
+    let signal: AbortSignal | undefined;
+    const fetchMetrics = vi.fn((_platform, _postId, _accountId, requestSignal: AbortSignal) => {
+      signal = requestSignal;
+      return new Promise<{ likes: number }>(() => {});
+    });
+    const capture = captureSnapshots({ posts, analytics, fetchMetrics, minAgeMs: HOUR, fetchTimeoutMs: 100 });
+    await vi.waitFor(() => expect(fetchMetrics).toHaveBeenCalledOnce());
+
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(await capture).toMatchObject({
+      captured: 0,
+      failed: [{ postId: "p1", platform: "linkedin", error: "Analytics request timed out after 100 ms" }],
+    });
+    expect(signal?.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await analytics.claim({ postId: "p1", platform: "linkedin" }, {
+      minAgeMs: 0,
+      token: "after-timeout",
+      leaseMs: 60_000,
+    })).toBe(true);
   });
 
   it("serializes concurrent memory captures for the same target", async () => {
