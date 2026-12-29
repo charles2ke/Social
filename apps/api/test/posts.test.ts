@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { PlatformId } from "@social/core";
+import { PrePublishError, type PlatformId } from "@social/core";
 import { createMemoryPostRepository } from "../src/posts.js";
 
 const media = [{ url: "https://example.com/a.jpg", kind: "image" as const }];
@@ -127,6 +127,47 @@ describe("publishing a stored post now", () => {
     expect(retry.mock.calls.map(([platform]) => platform)).toEqual(["facebook"]);
     expect(retried?.post.status).toBe("published");
     expect(retried?.post.lastError).toBeUndefined();
+  });
+
+  it("preserves ambiguous publish outcomes and requires explicit reconciliation before retrying", async () => {
+    const posts = createMemoryPostRepository();
+    const draft = await posts.create({ text: "hello", platforms: ["linkedin"] });
+    const timedOut = vi.fn(async () => { throw new DOMException("provider timed out", "TimeoutError"); });
+
+    const first = await posts.publishNow(draft.id, { publish: timedOut });
+    expect(first?.claimed && first.results).toMatchObject([{ platform: "linkedin", status: "unknown" }]);
+    const attempt = first?.post.attempts?.[0];
+    expect(attempt).toMatchObject({ platform: "linkedin", status: "pending", error: "provider timed out" });
+    expect(attempt?.reconciliationToken).toBeTruthy();
+
+    const retry = vi.fn(published);
+    const blocked = await posts.publishNow(draft.id, { publish: retry });
+    expect(retry).not.toHaveBeenCalled();
+    expect(blocked?.claimed && blocked.results).toMatchObject([{ platform: "linkedin", status: "unknown" }]);
+
+    const expectedAttempt = attempt!.reconciliationToken!;
+    expect(await posts.reconcile(draft.id, "linkedin", { outcome: "published", externalPostId: "linkedin-confirmed", expectedAttempt })).toBe("reconciled");
+    expect(await posts.reconcile(draft.id, "linkedin", { outcome: "resend", expectedAttempt })).toBe("conflict");
+    expect(await posts.get(draft.id)).toMatchObject({
+      status: "failed",
+      attempts: [{ platform: "linkedin", status: "success", externalPostId: "linkedin-confirmed" }],
+    });
+  });
+
+  it("treats a pre-publish timeout marker as retryable failure, not an unknown outcome", async () => {
+    const posts = createMemoryPostRepository();
+    const draft = await posts.create({ text: "hello", platforms: ["linkedin"] });
+    const prePublishFailure = vi.fn()
+      .mockRejectedValueOnce(new PrePublishError(new DOMException("credential refresh timed out", "TimeoutError")))
+      .mockImplementationOnce(published);
+
+    const failed = await posts.publishNow(draft.id, { publish: prePublishFailure });
+    expect(failed?.post.attempts).toMatchObject([{ platform: "linkedin", status: "failed", error: "credential refresh timed out" }]);
+    expect(failed?.post.attempts?.[0]).not.toHaveProperty("reconciliationToken");
+
+    const retried = await posts.publishNow(draft.id, { publish: prePublishFailure });
+    expect(prePublishFailure).toHaveBeenCalledTimes(2);
+    expect(retried?.post.status).toBe("published");
   });
 
   it("refuses a cancelled post", async () => {

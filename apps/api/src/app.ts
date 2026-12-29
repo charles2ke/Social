@@ -23,6 +23,7 @@ import type { ApiConfig } from "./config.js";
 import { createOAuthStates } from "./oauth-state.js";
 import { hasOverrides, parsePlatformOverrides } from "./overrides.js";
 import { isEditable, PostValidationError, type PostInput, type PostPublisher, type PostRepository, type PostStatus } from "./posts.js";
+import { isUnknownPublishError } from "./publishing.js";
 import type { Publisher } from "./publisher.js";
 
 declare module "fastify" {
@@ -317,6 +318,27 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     const post = await posts.get(request.params.id);
     return post ?? reply.code(404).send({ error: "Post not found" });
   });
+  /** Records an operator-verified outcome for one specific unconfirmed attempt. */
+  app.post<{ Params: { id: string; platform: string } }>("/posts/:id/reconcile/:platform", async (request, reply) => {
+    const { id, platform } = request.params;
+    if (!isPostId(id)) return reply.code(400).send({ error: "Invalid post id" });
+    if (!isPlatform(platform)) return reply.code(400).send({ error: "Unknown platform" });
+    const { outcome, expectedAttempt, externalPostId } = asBody(request.body);
+    if (typeof expectedAttempt !== "string" || !expectedAttempt || expectedAttempt.length > 128) {
+      return reply.code(400).send({ error: "expectedAttempt is required" });
+    }
+    if (outcome !== "published" && outcome !== "resend") return reply.code(400).send({ error: "outcome must be published or resend" });
+    if (outcome === "published" && (typeof externalPostId !== "string" || !isPlatformPostId(externalPostId))) {
+      return reply.code(400).send({ error: "A valid externalPostId is required" });
+    }
+    if (outcome === "resend" && externalPostId !== undefined) return reply.code(400).send({ error: "externalPostId is only valid for published" });
+    const result = await posts.reconcile(id, platform, outcome === "published"
+      ? { outcome, expectedAttempt, externalPostId: externalPostId as string }
+      : { outcome, expectedAttempt });
+    if (result === "not_found") return reply.code(404).send({ error: "Post not found" });
+    if (result === "conflict") return reply.code(409).send({ error: "Attempt is not unconfirmed, has changed, or post is publishing" });
+    return { reconciled: true };
+  });
   /**
    * Publishes a stored draft, scheduled or failed post right away, applying any
    * `{ text, media, platforms, platformOverrides }` in the body first.
@@ -425,7 +447,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
           const result = await publisher.publish(platform, draft);
           return { platform, status: "published" as const, ...result };
         } catch (error) {
-          return { platform, status: "failed" as const, error: redactSecrets(error instanceof Error ? error.message : "Publishing failed") };
+          return { platform, status: isUnknownPublishError(error) ? "unknown" as const : "failed" as const, error: redactSecrets(error instanceof Error ? error.message : "Publishing failed") };
         }
       }),
     );

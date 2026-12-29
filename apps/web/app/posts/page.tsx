@@ -134,6 +134,13 @@ export default function PostsPage() {
       const { post: settled, results } = await callApi<PublishNowResponse>(`/posts/${encodeURIComponent(post.id)}/publish`, { method: "POST" });
       replace(settled);
       const failed = results.filter((result) => result.status === "failed");
+      const unknown = results.filter((result) => result.status === "unknown");
+      if (unknown.length) {
+        return {
+          message: `Outcome unconfirmed for ${labels(unknown.map((result) => result.platform))} — check the platform before retrying to avoid duplicates.`,
+          tone: "error",
+        };
+      }
       return failed.length
         ? { message: `Publishing to ${labels(failed.map((result) => result.platform))} failed — see the post for the error.`, tone: "error" }
         : { message: `Published to ${labels(results.map((result) => result.platform))}.`, tone: "success" };

@@ -112,6 +112,47 @@ describe("Postgres post repository", () => {
     expect(retried?.post.lastError).toBeUndefined();
   });
 
+  it("keeps an ambiguous platform attempt out of retries until it is reconciled", async () => {
+    const draft = await posts.create({ text: "hello", platforms: ["linkedin"] });
+    const timedOut = vi.fn(async () => { throw new DOMException("provider timed out", "TimeoutError"); });
+
+    const first = await posts.publishNow(draft.id, { publish: timedOut });
+    expect(first?.claimed && first.results).toMatchObject([{ platform: "linkedin", status: "unknown" }]);
+    const attempt = first?.post.attempts?.[0];
+    expect(attempt).toMatchObject({ platform: "linkedin", status: "pending", error: "provider timed out" });
+    expect(attempt?.reconciliationToken).toBeTruthy();
+
+    const retry = vi.fn(published);
+    const blocked = await posts.publishNow(draft.id, { publish: retry });
+    expect(retry).not.toHaveBeenCalled();
+    expect(blocked?.claimed && blocked.results).toMatchObject([{ platform: "linkedin", status: "unknown" }]);
+
+    const expectedAttempt = attempt!.reconciliationToken!;
+    expect(await posts.reconcile(draft.id, "linkedin", { outcome: "published", externalPostId: "linkedin-confirmed", expectedAttempt })).toBe("reconciled");
+    expect(await posts.reconcile(draft.id, "linkedin", { outcome: "resend", expectedAttempt })).toBe("conflict");
+    expect(await posts.get(draft.id)).toMatchObject({
+      status: "failed",
+      attempts: [{ platform: "linkedin", status: "success", externalPostId: "linkedin-confirmed" }],
+    });
+  });
+
+  it("only authorizes resend for the current unconfirmed attempt", async () => {
+    const draft = await posts.create({ text: "hello", platforms: ["linkedin"] });
+    const timedOut = vi.fn(async () => { throw new DOMException("provider timed out", "TimeoutError"); });
+    const first = await posts.publishNow(draft.id, { publish: timedOut });
+    const oldToken = first!.post.attempts![0]!.reconciliationToken!;
+    expect(await posts.reconcile(draft.id, "linkedin", { outcome: "resend", expectedAttempt: oldToken })).toBe("reconciled");
+    const second = await posts.publishNow(draft.id, { publish: timedOut });
+    const currentToken = second!.post.attempts![0]!.reconciliationToken!;
+    expect(currentToken).not.toBe(oldToken);
+    expect(await posts.reconcile(draft.id, "linkedin", { outcome: "resend", expectedAttempt: oldToken })).toBe("conflict");
+    expect(await posts.reconcile(draft.id, "linkedin", { outcome: "resend", expectedAttempt: currentToken })).toBe("reconciled");
+    const send = vi.fn(published);
+    const settled = await posts.publishNow(draft.id, { publish: send });
+    expect(send).toHaveBeenCalledOnce();
+    expect(settled?.post.status).toBe("published");
+  });
+
   it("refuses a post the worker is already publishing", async () => {
     const row = await prisma.post.create({ data: { content: "busy", status: "PUBLISHING", platforms: ["LINKEDIN"], claimToken: "worker-claim" } });
     const publish = vi.fn(published);

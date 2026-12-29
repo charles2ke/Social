@@ -1,4 +1,5 @@
 import { PlatformApiError } from "../http.js";
+import { beforePublish } from "../publish-error.js";
 import type { PlatformSpec } from "./base.js";
 
 const API = "https://www.googleapis.com/youtube/v3";
@@ -48,23 +49,26 @@ export const youtubeSpec: PlatformSpec = {
       throw new Error(`YOUTUBE_UPLOAD_TIMEOUT_MS must be a whole number between 1 and ${MAX_ABORT_TIMEOUT_MS} milliseconds`);
     }
     const maxBytes = Number.parseInt(ctx.env.MEDIA_MAX_DOWNLOAD_BYTES ?? "", 10);
-    const file = await ctx.download(source, { maxBytes: maxBytes > 0 ? maxBytes : DEFAULT_MAX_VIDEO_BYTES });
+    const file = await beforePublish(() => ctx.download(source, { maxBytes: maxBytes > 0 ? maxBytes : DEFAULT_MAX_VIDEO_BYTES }));
     if (file.contentType && !uploadableType.test(file.contentType)) {
       throw new Error(`The media to upload is not a video (content-type ${file.contentType.slice(0, 100)})`);
     }
     const authorization = ["Bearer", ctx.token.accessToken].join(" ");
     const [title, ...rest] = post.text.split("\n");
-    const start = await ctx.fetch(`${UPLOAD}?uploadType=resumable&part=snippet,status`, {
-      method: "POST",
-      headers: { Authorization: authorization, "Content-Type": "application/json", "X-Upload-Content-Type": "video/*" },
-      body: JSON.stringify({
-        snippet: { title: title.slice(0, 100), description: rest.join("\n") },
-        status: { privacyStatus: ctx.env.YOUTUBE_PRIVACY_STATUS ?? "private" },
-      }),
+    const session = await beforePublish(async () => {
+      const start = await ctx.fetch(`${UPLOAD}?uploadType=resumable&part=snippet,status`, {
+        method: "POST",
+        headers: { Authorization: authorization, "Content-Type": "application/json", "X-Upload-Content-Type": "video/*" },
+        body: JSON.stringify({
+          snippet: { title: title.slice(0, 100), description: rest.join("\n") },
+          status: { privacyStatus: ctx.env.YOUTUBE_PRIVACY_STATUS ?? "private" },
+        }),
+      });
+      if (!start.ok) throw new PlatformApiError("youtube", start.status, await start.text());
+      const location = start.headers.get("location");
+      if (!location) throw new Error("YouTube did not return a resumable upload session");
+      return location;
     });
-    if (!start.ok) throw new PlatformApiError("youtube", start.status, await start.text());
-    const session = start.headers.get("location");
-    if (!session) throw new Error("YouTube did not return a resumable upload session");
 
     const upload = await ctx.fetch(session, {
       method: "PUT",

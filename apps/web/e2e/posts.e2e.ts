@@ -129,6 +129,49 @@ test("records a partial failure and retries only the platform that failed", asyn
   await expect(page).not.toHaveURL(/\?post=/);
 });
 
+test("warns when publishing has an unconfirmed platform outcome", async ({ page }) => {
+  const text = uniqueText("Unconfirmed publish");
+  await page.goto("/");
+  await page.getByLabel("Post text").fill(text);
+  await choosePlatforms(page, ["LinkedIn"]);
+  await page.getByRole("button", { name: "Save draft" }).click();
+  await expect(page.getByRole("status")).toContainText("Draft saved.");
+  const id = new URL(page.url()).searchParams.get("post");
+  expect(id).toBeTruthy();
+
+  const settled = {
+    id,
+    text,
+    media: [],
+    platforms: ["linkedin"],
+    status: "failed",
+    createdAt: new Date().toISOString(),
+    lastError: "linkedin: provider request timed out",
+    attempts: [{
+      platform: "linkedin",
+      status: "pending",
+      error: "provider request timed out",
+      reconciliationToken: "attempt-token",
+    }],
+  };
+  let published = false;
+  await page.route(`${apiOrigin}/posts/${id}/publish`, (route) => {
+    published = true;
+    return route.fulfill({ json: { post: settled, results: [{ platform: "linkedin", status: "unknown", error: "provider request timed out" }] } });
+  });
+  await page.route(`${apiOrigin}/posts`, async (route) => {
+    const response = await route.fetch();
+    const posts = await response.json() as { id: string }[];
+    return route.fulfill({ response, json: published ? posts.map((post) => post.id === id ? settled : post) : posts });
+  });
+  await page.goto("/posts");
+  const card = page.getByRole("article").filter({ hasText: text });
+  await card.getByRole("button", { name: "Publish now" }).click();
+
+  await expect(page.getByRole("status")).toContainText("Outcome unconfirmed for LinkedIn");
+  await expect(card.getByRole("listitem")).toContainText("unconfirmed");
+});
+
 test("schedules a post, warns that memory mode never publishes it, and cancels it", async ({ page }) => {
   const text = uniqueText("Weekly digest");
   await page.goto("/");

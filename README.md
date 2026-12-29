@@ -319,6 +319,7 @@ response bodies are JSON.
 | `POST /schedule` | Queue a post for the worker |
 | `GET /posts`, `GET /posts/:id` | List posts (newest first) and inspect one with its per-platform attempts |
 | `POST /posts/:id/publish` | Publish a saved post now, optionally applying `{ text, media, platforms, platformOverrides }` first; returns `{ post, results }` |
+| `POST /posts/:id/reconcile/:platform` | Record a verified outcome for an unconfirmed attempt, or explicitly authorize a resend |
 | `POST /posts/:id/cancel` | Cancel a draft, scheduled or failed post |
 | `GET /analytics/:platform/:postId` | Metrics for a published post |
 
@@ -415,7 +416,7 @@ or a YouTube post with no video. `GET /platforms` and the MCP
 `list_platforms` tool return those constraints, `POST /media/validate`
 reports per-platform compatibility for a draft (the dashboard uses it to warn
 while you compose), and `POST /publish` returns a per-platform
-`status: "published" | "failed"` instead of failing the whole request.
+`status: "published" | "failed" | "unknown"` instead of failing the whole request.
 
 ## Scheduling
 
@@ -464,7 +465,28 @@ Errors stored on a post or an attempt are passed through `redactSecrets`, so
 tokens never reach the database or the API response.
 Outbound provider requests using the default fetch implementation time out
 after two minutes, including response-body reads. A timed-out publish may
-still have succeeded at the provider; check its status before retrying.
+still have succeeded at the provider. Unconfirmed stored attempts are not
+automatically resent. To recover:
+
+1. Make sure the original provider call has ended and check the platform
+   directly for the post. Do not authorize a resend while delivery could
+   still complete.
+2. Read `GET /posts/:id` and copy the pending attempt's
+   `reconciliationToken`. For a confirmed success, call
+   `POST /posts/:id/reconcile/:platform` with
+   `{ "outcome": "published", "expectedAttempt": "<token>", "externalPostId": "<provider post id>" }`.
+   If you have verified it was not delivered and explicitly authorize
+   sending again, use `{ "outcome": "resend", "expectedAttempt": "<token>" }`.
+3. Reconciliation only records the decision; it does not itself publish or
+   change the post's status. A scheduled post may be picked up by the worker
+   immediately; a failed post can be retried or scheduled again. A retry
+   skips confirmed successes.
+
+The action returns 409 if the post is being published, the attempt is no
+longer pending, or the token no longer identifies that attempt. Re-read the
+post and recheck the platform before deciding again. Stateless `POST /publish`
+has no saved attempt to reconcile; check an unknown outcome at the provider
+before deciding whether to submit it again.
 YouTube resumable video uploads use a separate configurable timeout
 (`YOUTUBE_UPLOAD_TIMEOUT_MS`, default 30 minutes) for the upload PUT.
 

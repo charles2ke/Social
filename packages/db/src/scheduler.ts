@@ -255,8 +255,9 @@ export async function failPost(
 
 /**
  * Upserts the per-platform outcome of a publish attempt. The unique
- * (post_id, platform) key makes this idempotent: a retried post updates its
- * existing row instead of appending a duplicate attempt.
+ * (post_id, platform) key keeps one row per target. Each PENDING write gets a
+ * fresh id so a reconciliation request for an older call cannot resolve a
+ * later call. A claim token fences a worker that lost its lease.
  */
 export async function recordAttempt(
   prisma: PrismaClient,
@@ -269,18 +270,31 @@ export async function recordAttempt(
     error?: string | null;
     completedAt?: Date | null;
   },
-): Promise<void> {
+  options: { claimToken?: string } = {},
+): Promise<boolean> {
   const data = {
+    ...(attempt.status === "PENDING" ? { id: randomUUID() } : {}),
     accountId: attempt.accountId ?? null,
     status: attempt.status,
     externalPostId: attempt.externalPostId ?? null,
     error: attempt.error ?? null,
     completedAt: attempt.completedAt ?? null,
   };
-  await prisma.platformPublishAttempt.upsert({
-    where: { postId_platform: { postId: attempt.postId, platform: attempt.platform } },
-    create: { postId: attempt.postId, platform: attempt.platform, ...data },
-    update: data,
+  return prisma.$transaction(async (tx) => {
+    if (options.claimToken) {
+      await tx.$queryRaw`SELECT id FROM posts WHERE id = ${attempt.postId} FOR UPDATE`;
+      const post = await tx.post.findFirst({
+        where: { id: attempt.postId, status: "PUBLISHING", claimToken: options.claimToken },
+        select: { id: true },
+      });
+      if (!post) return false;
+    }
+    await tx.platformPublishAttempt.upsert({
+      where: { postId_platform: { postId: attempt.postId, platform: attempt.platform } },
+      create: { postId: attempt.postId, platform: attempt.platform, ...data },
+      update: data,
+    });
+    return true;
   });
 }
 

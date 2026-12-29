@@ -267,8 +267,11 @@ export default function Dashboard() {
         setStatus({ message: "Published.", tone: "success", postsLink: true });
       } else {
         track(published.post);
+        const unknown = published.results.filter((result) => result.status === "unknown");
         setStatus({
-          message: "Some platforms failed, so the post was saved as failed. Fix it and publish again — platforms that already succeeded are skipped.",
+          message: unknown.length
+            ? `A publish outcome is unconfirmed for ${unknown.map((result) => platformMeta(result.platform).label).join(", ")}. Check the platform before retrying to avoid duplicates.`
+            : "Some platforms failed, so the post was saved as failed. Fix it and publish again — platforms that already succeeded are skipped.",
           tone: "error",
           postsLink: true,
         });
@@ -611,6 +614,10 @@ export default function Dashboard() {
                         <LinkIcon width={14} height={14} /> view
                       </a>
                     ) : null}
+                  </span>
+                ) : result.status === "unknown" ? (
+                  <span className="ml-auto flex items-center gap-2 text-amber-600 dark:text-amber-400">
+                    <ClockIcon width={16} height={16} /> outcome unconfirmed — {result.error}
                   </span>
                 ) : (
                   <span className="ml-auto flex items-center gap-2 text-rose-500">

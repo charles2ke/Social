@@ -7,7 +7,11 @@ export type PublishFn = (platform: PlatformId, draft: PostDraft) => Promise<Publ
 /** What one publish attempt did on one platform. */
 export type PlatformOutcome =
   | { platform: PlatformId; status: "published"; platformPostId: string; url?: string }
+  | { platform: PlatformId; status: "unknown"; error: string }
   | { platform: PlatformId; status: "failed"; error: string };
+
+export const isUnknownPublishError = (error: unknown): boolean =>
+  error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
 
 export type ClaimedPostOutcome = {
   /** False when the claim was lost mid-publish — the caller must then leave the post alone. */
@@ -82,7 +86,7 @@ export async function publishClaimedPost(options: {
   if (unconfirmed.length) {
     const reason = "previous publish outcome is unknown — reconcile the post on the platform before retrying";
     errors.push(`${unconfirmed.map(toPlatformId).join(", ")}: ${reason}`);
-    results.push(...unconfirmed.map((target) => ({ platform: toPlatformId(target), status: "failed" as const, error: reason })));
+    results.push(...unconfirmed.map((target) => ({ platform: toPlatformId(target), status: "unknown" as const, error: reason })));
   }
   if (!post.platforms.length) {
     errors.push("no target platforms — the post cannot be published");
@@ -99,26 +103,26 @@ export async function publishClaimedPost(options: {
       const accountId = await options.accountIdFor?.(platform);
       // Recorded before the call so a crash in the publish window leaves a
       // PENDING row rather than looking like an attempt that never happened.
-      await recordAttempt(prisma, { postId: post.id, platform: target, accountId: accountId ?? null, status: "PENDING" });
+      leaseHeld = await recordAttempt(prisma, { postId: post.id, platform: target, accountId: accountId ?? null, status: "PENDING" }, { claimToken });
+      if (!leaseHeld) break;
       try {
         const result = await options.publish(platform, draft);
-        await recordAttempt(prisma, {
+        leaseHeld = await recordAttempt(prisma, {
           postId: post.id,
           platform: target,
           accountId: accountId ?? null,
           status: "SUCCESS",
           externalPostId: result.platformPostId,
           completedAt: new Date(),
-        });
+        }, { claimToken });
+        if (!leaseHeld) break;
         results.push({ platform, status: "published", platformPostId: result.platformPostId, ...(result.url ? { url: result.url } : {}) });
       } catch (error) {
         const message = redactSecrets(error instanceof Error ? error.message : "Publishing failed");
         errors.push(`${platform}: ${message}`);
-        results.push({ platform, status: "failed", error: message });
-        const unconfirmed =
-          error instanceof Error &&
-          (error.name === "TimeoutError" || error.name === "AbortError");
-        await recordAttempt(prisma, {
+        const unconfirmed = isUnknownPublishError(error);
+        results.push({ platform, status: unconfirmed ? "unknown" : "failed", error: message });
+        leaseHeld = await recordAttempt(prisma, {
           postId: post.id,
           platform: target,
           accountId: accountId ?? null,
@@ -127,7 +131,8 @@ export async function publishClaimedPost(options: {
           status: unconfirmed ? "PENDING" : "FAILED",
           error: message,
           completedAt: unconfirmed ? null : new Date(),
-        });
+        }, { claimToken });
+        if (!leaseHeld) break;
       }
     }
   });

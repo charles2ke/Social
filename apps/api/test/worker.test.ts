@@ -1,5 +1,8 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { adapters } from "@social/core";
 import { createPrismaClient } from "@social/db";
+import { createMemoryAccountRepository } from "../src/accounts.js";
+import { createPublisher } from "../src/publisher.js";
 import { runWorkerTick } from "../src/worker.js";
 import { testDatabaseUrl } from "../../../packages/db/test/setup.js";
 
@@ -130,6 +133,34 @@ describe("runWorkerTick", () => {
     const retry = await runWorkerTick({ prisma, publish });
     expect(retry).toMatchObject({ claimed: 1, published: 0, failed: 1 });
     expect(publish).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries after a credential refresh timeout before any post was sent", async () => {
+    const post = await scheduledPost({ platforms: ["LINKEDIN"] });
+    const accounts = createMemoryAccountRepository();
+    await accounts.connect("linkedin", { id: "acct", name: "Account" }, {
+      accessToken: "old",
+      refreshToken: "refresh",
+      expiresAt: new Date(0),
+    });
+    const refresh = vi.spyOn(adapters.linkedin, "refreshToken")
+      .mockRejectedValueOnce(new DOMException("refresh timed out", "TimeoutError"))
+      .mockResolvedValueOnce({ accessToken: "new", expiresAt: new Date(Date.now() + 3_600_000) });
+    const send = vi.spyOn(adapters.linkedin, "publish").mockResolvedValue({ platformPostId: "urn:1", publishedAt: new Date() });
+    try {
+      const { publish } = createPublisher(accounts, { mockMode: false });
+      await runWorkerTick({ prisma, publish });
+      expect(send).not.toHaveBeenCalled();
+      expect(await prisma.platformPublishAttempt.findFirstOrThrow({ where: { postId: post.id } })).toMatchObject({ status: "FAILED" });
+      await prisma.post.update({ where: { id: post.id }, data: { nextAttemptAt: null } });
+      await runWorkerTick({ prisma, publish });
+      expect(refresh).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenCalledOnce();
+      expect((await prisma.post.findUniqueOrThrow({ where: { id: post.id } })).status).toBe("PUBLISHED");
+    } finally {
+      refresh.mockRestore();
+      send.mockRestore();
+    }
   });
 
   it("fails a post that has no target platforms instead of marking it published", async () => {

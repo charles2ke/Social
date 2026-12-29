@@ -90,6 +90,42 @@ describe("authentication", () => {
   });
 });
 
+describe("reconciling unconfirmed attempts", () => {
+  it("reports stateless ambiguous timeouts as unknown rather than a definite failure", async () => {
+    const accounts = createMemoryAccountRepository();
+    const publisher = createPublisher(accounts, { mockMode: true });
+    const app = await setup({
+      accounts,
+      publisher: { ...publisher, publish: async () => { throw new DOMException("timed out", "TimeoutError"); } },
+    });
+    const response = await app.inject({ method: "POST", url: "/publish", headers: auth, payload: { text: "hello", platforms: ["linkedin"] } });
+    expect(response.json()).toMatchObject([{ platform: "linkedin", status: "unknown" }]);
+    await app.close();
+  });
+
+  it("validates the request and passes a specific attempt to the repository", async () => {
+    const repository = createMemoryPostRepository();
+    const reconcile = vi.fn<PostRepository["reconcile"]>()
+      .mockResolvedValueOnce("reconciled")
+      .mockResolvedValueOnce("conflict")
+      .mockResolvedValueOnce("not_found");
+    const app = await setup({ posts: { ...repository, reconcile } });
+    const url = "/posts/12345678/reconcile/linkedin";
+    const send = (payload: object, headers = auth) => app.inject({ method: "POST", url, headers, payload });
+
+    expect((await send({ outcome: "resend", expectedAttempt: "attempt-1" }, {})).statusCode).toBe(401);
+    expect((await send({ outcome: "resend" })).statusCode).toBe(400);
+    expect((await send({ outcome: "published", expectedAttempt: "attempt-1" })).statusCode).toBe(400);
+    expect((await send({ outcome: "resend", expectedAttempt: "attempt-1", externalPostId: "id" })).statusCode).toBe(400);
+    expect((await send({ outcome: "published", expectedAttempt: "attempt-1", externalPostId: "urn:post:1" })).json()).toEqual({ reconciled: true });
+    expect(reconcile).toHaveBeenCalledWith("12345678", "linkedin", { outcome: "published", expectedAttempt: "attempt-1", externalPostId: "urn:post:1" });
+    expect((await send({ outcome: "resend", expectedAttempt: "attempt-1" })).statusCode).toBe(409);
+    expect((await send({ outcome: "resend", expectedAttempt: "attempt-1" })).statusCode).toBe(404);
+    expect((await app.inject({ method: "POST", url: "/posts/12345678/reconcile/not-a-platform", headers: auth, payload: {} })).statusCode).toBe(400);
+    await app.close();
+  });
+});
+
 describe("responses", () => {
   it("sets security headers and allows only listed origins", async () => {
     const app = await setup();

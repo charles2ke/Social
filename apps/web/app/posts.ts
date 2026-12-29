@@ -4,7 +4,7 @@ import { clearSession, sessionToken } from "./session";
 
 /** Mirrors `StoredPost` in apps/api/src/posts.ts. */
 export type PostStatus = "draft" | "scheduled" | "publishing" | "published" | "failed" | "cancelled";
-export type PostAttempt = { platform: string; status: string; externalPostId?: string; error?: string };
+export type PostAttempt = { platform: string; status: string; externalPostId?: string; error?: string; reconciliationToken?: string };
 export type StoredPost = {
   id: string;
   text: string;
@@ -20,7 +20,7 @@ export type StoredPost = {
   /** One entry per platform the post was sent to; `pending` means the outcome was never confirmed. */
   attempts?: PostAttempt[];
 };
-export type PublishResult = { platform: string; status: "published" | "failed"; url?: string; error?: string };
+export type PublishResult = { platform: string; status: "published" | "failed" | "unknown"; url?: string; error?: string };
 export type PublishNowResponse = { post: StoredPost; results: PublishResult[] };
 
 /** Draft, scheduled and failed posts can still be edited, published or cancelled; the rest are in flight or done. */

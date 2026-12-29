@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { adapters, redactSecrets, textProblems, type MediaAttachment, type PlatformId, type PlatformOverrides, type PostDraft } from "@social/core";
 import type { Prisma } from "@social/db";
 import { hasOverrides, storedOverrides } from "./overrides.js";
-import type { PlatformOutcome, PublishFn } from "./publishing.js";
+import { isUnknownPublishError, type PlatformOutcome, type PublishFn } from "./publishing.js";
 import { stringEnv } from "./env.js";
 
 export type PostStatus = "draft" | "scheduled" | "publishing" | "published" | "failed" | "cancelled";
@@ -19,7 +19,7 @@ export type StoredPost = {
   nextAttemptAt?: string;
   createdAt: string;
   lastError?: string;
-  attempts?: { platform: PlatformId; status: string; externalPostId?: string; error?: string }[];
+  attempts?: { platform: PlatformId; status: string; externalPostId?: string; error?: string; reconciliationToken?: string }[];
 };
 
 export type PostInput = {
@@ -43,6 +43,12 @@ export type PublishNowResult =
   /** The post's status did not allow publishing; it is returned unchanged. */
   | { claimed: false; post: StoredPost };
 
+export type ReconciliationInput =
+  | { outcome: "published"; externalPostId: string; expectedAttempt: string }
+  | { outcome: "resend"; expectedAttempt: string };
+export type ReconciliationResult = "not_found" | "conflict" | "reconciled";
+type UnknownPlatformOutcome = { platform: PlatformId; status: "unknown"; error: string };
+
 export interface PostRepository {
   /** Newest first. */
   list(status?: PostStatus): Promise<StoredPost[]>;
@@ -58,6 +64,8 @@ export interface PostRepository {
   schedule(id: string, scheduledFor: Date, changes?: Partial<PostInput>): Promise<StoredPost | undefined>;
   /** Returns the post unchanged when it is already claimed or terminal. */
   cancel(id: string): Promise<StoredPost | undefined>;
+  /** Resolves a pending publish attempt only when its reconciliation token is current. */
+  reconcile(id: string, platform: PlatformId, input: ReconciliationInput): Promise<ReconciliationResult>;
   /**
    * Publishes a draft, scheduled or failed post right away, applying `changes`
    * in the same transition. Platforms that already succeeded are skipped, so
@@ -170,19 +178,32 @@ export function createMemoryPostRepository(): PostRepository {
       validatePublishable(merged);
       const claimed = put({ ...merged, status: "publishing", scheduledFor: new Date().toISOString() });
       const attempts = new Map((claimed.attempts ?? []).map((attempt) => [attempt.platform, attempt]));
-      const results: PlatformOutcome[] = [];
+      const results: (PlatformOutcome | UnknownPlatformOutcome)[] = [];
       const errors = claimed.platforms.length ? [] : ["no target platforms — the post cannot be published"];
       for (const platform of claimed.platforms) {
-        if (attempts.get(platform)?.status === "success") continue;
+        const previous = attempts.get(platform);
+        if (previous?.status === "success") continue;
+        if (previous?.status === "pending") {
+          const error = "previous publish outcome is unknown — reconcile the post on the platform before retrying";
+          errors.push(`${platform}: ${error}`);
+          results.push({ platform, status: "unknown", error });
+          continue;
+        }
         try {
           const result = await publisher.publish(platform, draftOf(claimed));
           attempts.set(platform, { platform, status: "success", externalPostId: result.platformPostId });
           results.push({ platform, status: "published", platformPostId: result.platformPostId, ...(result.url ? { url: result.url } : {}) });
         } catch (error) {
           const message = redactSecrets(error instanceof Error ? error.message : "Publishing failed");
-          attempts.set(platform, { platform, status: "failed", error: message });
+          const unconfirmed = isUnknownPublishError(error);
+          attempts.set(platform, {
+            platform,
+            status: unconfirmed ? "pending" : "failed",
+            ...(unconfirmed ? { reconciliationToken: randomUUID() } : {}),
+            error: message,
+          });
           errors.push(`${platform}: ${message}`);
-          results.push({ platform, status: "failed", error: message });
+          results.push(unconfirmed ? { platform, status: "unknown", error: message } : { platform, status: "failed", error: message });
         }
       }
       const settled: StoredPost = { ...claimed, attempts: [...attempts.values()], status: errors.length ? "failed" : "published" };
@@ -190,13 +211,29 @@ export function createMemoryPostRepository(): PostRepository {
       else delete settled.lastError;
       return { claimed: true, post: put(settled), results };
     },
+    async reconcile(id, platform, input) {
+      const post = posts.get(id);
+      if (!post) return "not_found";
+      if (post.status === "publishing") return "conflict";
+      const attempt = post.attempts?.find((item) => item.platform === platform);
+      if (attempt?.status !== "pending" || !attempt.reconciliationToken || attempt.reconciliationToken !== input.expectedAttempt) {
+        return "conflict";
+      }
+      const attempts = (post.attempts ?? []).map((item) => item.platform !== platform
+        ? item
+        : input.outcome === "published"
+          ? { platform, status: "success", externalPostId: input.externalPostId }
+          : { platform, status: "failed" });
+      put({ ...post, attempts });
+      return "reconciled";
+    },
   };
 }
 
 type PrismaModule = typeof import("@social/db");
 type PrismaClient = ReturnType<PrismaModule["getPrismaClient"]>;
 type PostRow = Awaited<ReturnType<PrismaClient["post"]["findFirstOrThrow"]>> & {
-  attempts?: { platform: string; status: string; externalPostId: string | null; error: string | null }[];
+  attempts?: { id: string; platform: string; status: string; externalPostId: string | null; error: string | null }[];
 };
 
 const toPlatformEnum = (platform: PlatformId) => platform.toUpperCase() as Uppercase<PlatformId>;
@@ -236,6 +273,7 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
               status: attempt.status.toLowerCase(),
               ...(attempt.externalPostId ? { externalPostId: attempt.externalPostId } : {}),
               ...(attempt.error ? { error: attempt.error } : {}),
+              ...(attempt.status === "PENDING" ? { reconciliationToken: attempt.id } : {}),
             })),
           }
         : {}),
@@ -369,6 +407,31 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
       }
       const row = await find(id);
       return row ? { claimed: true, post: toPost(row), results: outcome.results } : undefined;
+    },
+    async reconcile(id, platform, input) {
+      return withLockedPost(id, async (tx, row) => {
+        if (!row) return "not_found";
+        const post = toPost(row);
+        if (post.status === "publishing") return "conflict";
+        const attempt = row.attempts?.find((item) =>
+          toPlatformId(item.platform) === platform &&
+          item.status === "PENDING" &&
+          item.id === input.expectedAttempt,
+        );
+        if (!attempt) return "conflict";
+        const updated = await tx.platformPublishAttempt.updateMany({
+          where: {
+            id: input.expectedAttempt,
+            postId: id,
+            platform: toPlatformEnum(platform),
+            status: "PENDING",
+          },
+          data: input.outcome === "published"
+            ? { status: "SUCCESS", externalPostId: input.externalPostId, error: null, completedAt: new Date() }
+            : { status: "FAILED", externalPostId: null, error: null, completedAt: new Date() },
+        });
+        return updated.count ? "reconciled" : "conflict";
+      });
     },
   };
 }
