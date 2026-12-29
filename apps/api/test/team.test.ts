@@ -164,6 +164,30 @@ describe.each(["memory", "postgres"] as const)("team workflow on %s storage", (s
     expect(edited.body).not.toHaveProperty("approval");
   });
 
+  it("lets a post queued before approvals were on be reviewed and rescheduled", async () => {
+    const queue = async (text: string) => (await call(adminToken, "/schedule", { text, platforms: ["linkedin"], scheduledFor: tomorrow() })).body;
+    const [approved, rejected, retimed] = [await queue("Approve me"), await queue("Reject me"), await queue("Retime me")];
+    const editor = await join("Edie", "editor");
+    const later = new Date(Date.now() + 2 * 86_400_000).toISOString();
+    const reschedule = () => call(editor.session, "/schedule", { id: approved.id, platforms: ["linkedin"], scheduledFor: later });
+    expect((await reschedule()).status).toBe(403);
+
+    const submitted = await call(editor.session, `/posts/${approved.id}/submit`, {});
+    expect(submitted).toMatchObject({ status: 200, body: { status: "scheduled", scheduledFor: approved.scheduledFor, approval: { status: "pending" } } });
+    expect((await reschedule()).status).toBe(403);
+    expect((await approve(adminToken, submitted.body)).body).toMatchObject({ status: "scheduled", approval: { status: "approved" } });
+    expect(await reschedule()).toMatchObject({ status: 201, body: { id: approved.id, scheduledFor: later } });
+
+    const unwanted = (await call(editor.session, `/posts/${rejected.id}/submit`, {})).body;
+    expect((await approve(adminToken, unwanted, "reject")).body).toMatchObject({ status: "draft", scheduledFor: rejected.scheduledFor, approval: { status: "rejected" } });
+
+    // Moving the time through an edit must not get around the review.
+    await call(editor.session, `/posts/${retimed.id}/submit`, {});
+    expect((await call(editor.session, `/drafts/${retimed.id}`, { scheduledFor: retimed.scheduledFor })).body.status).toBe("scheduled");
+    expect((await call(editor.session, `/drafts/${retimed.id}`, { scheduledFor: later })).body).toMatchObject({ status: "draft", scheduledFor: later, approval: { status: "pending" } });
+    expect((await call(adminToken, "/posts")).body).toHaveLength(3);
+  });
+
   it("plans a draft without queueing it or losing its approval", async () => {
     const editor = await join("Edie", "editor");
     const { id } = (await call(editor.session, "/drafts", { text: "Planned", platforms: ["linkedin"] })).body;

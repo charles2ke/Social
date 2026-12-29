@@ -43,7 +43,9 @@ function onDay(post: StoredPost, day: Date): Date {
   const time = timeOf(post);
   if (time) return at(time.getHours(), time.getMinutes());
   const now = new Date();
-  return dayKey(day) === dayKey(now) && at(defaultHour) <= now ? at(now.getHours() + 1) : at(defaultHour);
+  if (dayKey(day) !== dayKey(now) || at(defaultHour) > now) return at(defaultHour);
+  // The next full hour, but never past the day it was dropped on.
+  return now.getHours() < 23 ? at(now.getHours() + 1) : at(23, 59);
 }
 
 function PostChip({ post, selected, movable, onSelect }: { post: StoredPost; selected: boolean; movable: boolean; onSelect: () => void }) {

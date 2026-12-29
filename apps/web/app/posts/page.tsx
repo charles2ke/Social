@@ -149,8 +149,9 @@ export default function PostsPage() {
 
   const submit = (post: StoredPost) =>
     void run(post, async () => {
-      replace(await callApi<StoredPost>(`/posts/${encodeURIComponent(post.id)}/submit`, { method: "POST" }));
-      return { message: "Submitted for approval.", tone: "success" };
+      const submitted = await callApi<StoredPost>(`/posts/${encodeURIComponent(post.id)}/submit`, { method: "POST" });
+      replace(submitted);
+      return { message: submitted.status === "scheduled" ? "Submitted for approval. It stays queued for its current time." : "Submitted for approval.", tone: "success" };
     });
 
   const review = (post: StoredPost, decision: "approve" | "reject", note: string) =>
@@ -284,7 +285,7 @@ export default function PostsPage() {
                           onClick={() => publish(post)}
                         >
                           <SendIcon width={14} height={14} /> {busy ? "Working…" : post.status === "failed" ? "Retry" : "Publish now"}
-                        </button> : reviewing || post.status === "scheduled" ? null : (
+                        </button> : reviewing ? null : (
                           <button
                             type="button"
                             className="btn-primary px-3 py-1.5 text-xs"

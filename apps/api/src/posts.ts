@@ -88,7 +88,8 @@ export interface PostRepository {
   /**
    * Returns the post unchanged when its status no longer allows editing (see
    * `isEditable`). When approval is required, changing a scheduled post's
-   * content takes it out of the queue: it becomes a draft to be approved again.
+   * content, or the time of one that is not approved, takes it out of the queue:
+   * it becomes a draft to be approved.
    */
   update(id: string, changes: PostChanges, context?: ActionContext): Promise<StoredPost | undefined>;
   /**
@@ -107,12 +108,16 @@ export interface PostRepository {
    * automatically, the caller decides whether to retry or reschedule.
    */
   publishNow(id: string, publisher: PostPublisher, changes?: PostChanges, context?: ActionContext): Promise<PublishNowResult | undefined>;
-  /** Submits a draft or failed post's current content for approval. */
+  /**
+   * Submits a draft, scheduled or failed post's current content for approval.
+   * A scheduled post stays queued for its time while it is reviewed.
+   */
   submit(id: string, context?: ActionContext): Promise<ReviewResult | undefined>;
   /**
    * Approves or rejects the pending submission made at `submittedAt`. Naming the
    * submission means content that was edited and resubmitted while the
-   * reviewer was reading is never approved unseen.
+   * reviewer was reading is never approved unseen. Rejecting a scheduled post
+   * takes it out of the queue.
    */
   review(id: string, decision: { approve: boolean; submittedAt: Date; note?: string }, context?: ActionContext): Promise<ReviewResult | undefined>;
   /** The post's audit trail, oldest first; undefined when the post does not exist. */
@@ -178,18 +183,23 @@ function assertApproved(post: Pick<StoredPost, "approval">, context: ActionConte
 
 /** The actor recorded when a caller passes no context. */
 const actorOf = (context: ActionContext | undefined) => context?.actor ?? "system";
-/** Submitting is for content that is not queued, live or already under review. */
-const canSubmit = (post: StoredPost) => (post.status === "draft" || post.status === "failed") && (!post.approval || post.approval.status === "rejected");
+/**
+ * Submitting is for content that is not live or already under review. That
+ * includes queued posts, which may predate approvals being switched on.
+ */
+const canSubmit = (post: StoredPost) => editable.has(post.status) && (!post.approval || post.approval.status === "rejected");
 const canReview = (post: StoredPost, submittedAt: Date) =>
-  (post.status === "draft" || post.status === "failed") && post.approval?.status === "pending" && post.approval.at === submittedAt.toISOString();
-/** An approved post whose content changed while it was queued must leave the queue. */
-const mustUnschedule = (before: StoredPost, after: StoredPost, context: ActionContext | undefined) =>
-  Boolean(context?.requireApproval) && before.status === "scheduled" && contentKey(before) !== contentKey(after);
+  editable.has(post.status) && post.approval?.status === "pending" && post.approval.at === submittedAt.toISOString();
+/** A queued post must leave the queue when its content changes, or when it is retimed without being approved. */
+const mustUnschedule = (before: StoredPost, after: StoredPost, scheduledFor: Date | null | undefined, context: ActionContext | undefined) =>
+  Boolean(context?.requireApproval) &&
+  before.status === "scheduled" &&
+  (contentKey(before) !== contentKey(after) || (Boolean(scheduledFor) && after.approval?.status !== "approved"));
 
 /** What the audit trail says about an edit beyond that it happened. */
 const editDetail = (unscheduled: boolean, scheduledFor: Date | null | undefined) =>
   [
-    unscheduled ? "Removed from the queue: the content changed" : "",
+    unscheduled ? "Removed from the queue: the change needs approval" : "",
     scheduledFor ? `Planned for ${scheduledFor.toISOString()}` : scheduledFor === null ? "Planned time removed" : "",
   ].filter(Boolean).join(". ") || undefined;
 
@@ -270,7 +280,7 @@ export function createMemoryPostRepository(): PostRepository {
       const scheduledFor = plannedTime(post, changes.scheduledFor);
       const updated = { ...withChanges(post, changes), ...(scheduledFor !== undefined ? { scheduledFor: scheduledFor?.toISOString() } : {}) };
       if (updated.status === "scheduled") validatePublishable(updated);
-      const unschedule = mustUnschedule(post, updated, context);
+      const unschedule = mustUnschedule(post, updated, scheduledFor, context);
       assertTimed(post, unschedule, scheduledFor);
       if (unschedule) updated.status = "draft";
       record(id, context, "edited", editDetail(unschedule, scheduledFor));
@@ -307,7 +317,14 @@ export function createMemoryPostRepository(): PostRepository {
       if (!canReview(post, submittedAt)) return { ok: false, post };
       const status = approve ? "approved" : "rejected";
       record(id, context, status, note);
-      return { ok: true, post: put({ ...post, approval: { status, by: actorOf(context), at: new Date().toISOString(), ...(note ? { note } : {}) } }) };
+      return {
+        ok: true,
+        post: put({
+          ...post,
+          ...(!approve && post.status === "scheduled" ? { status: "draft" as const } : {}),
+          approval: { status, by: actorOf(context), at: new Date().toISOString(), ...(note ? { note } : {}) },
+        }),
+      };
     },
     async events(id) {
       return posts.has(id) ? (trail.get(id) ?? []) : undefined;
@@ -382,7 +399,8 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
       nextAttemptAt: row.nextAttemptAt?.toISOString(),
       createdAt: row.createdAt.toISOString(),
       ...(row.lastError ? { lastError: row.lastError } : {}),
-      ...(row.approvalStatus !== "NONE" && row.approvalAt
+      // A queued post can go out while still under review; there is nothing left to decide then.
+      ...(row.approvalStatus !== "NONE" && row.approvalAt && !(row.approvalStatus === "PENDING" && row.status === "PUBLISHED")
         ? {
             approval: {
               status: row.approvalStatus.toLowerCase() as ApprovalStatus,
@@ -487,8 +505,8 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
         if (!editable.has(post.status)) return post;
         const merged = withChanges(post, changes);
         if (post.status === "scheduled") validatePublishable(merged);
-        const unschedule = mustUnschedule(post, merged, context);
         const scheduledFor = plannedTime(post, changes.scheduledFor);
+        const unschedule = mustUnschedule(post, merged, scheduledFor, context);
         assertTimed(post, unschedule, scheduledFor);
         const updated = await tx.post.update({
           where: { id },
@@ -572,6 +590,7 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
             approvalBy: actorOf(context),
             approvalAt: new Date(),
             approvalNote: note || null,
+            ...(!approve && post.status === "scheduled" ? { status: "DRAFT", nextAttemptAt: null } : {}),
             events: { create: event(context, approve ? "approved" : "rejected", note) },
           },
           include: { attempts: true },

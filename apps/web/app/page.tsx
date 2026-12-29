@@ -74,7 +74,7 @@ export default function Dashboard() {
   const storage = useStorageMode();
   const { viewer, refresh: refreshViewer } = useViewer();
   /** The stored post being edited; unset while composing a new one. */
-  const [post, setPost] = useState<{ id: string; status: PostStatus; approval?: Approval; storedKey: string } | undefined>(undefined);
+  const [post, setPost] = useState<{ id: string; status: PostStatus; scheduledFor?: string; approval?: Approval; storedKey: string } | undefined>(undefined);
   // Tracks the post id synchronously, so the composer's own URL updates are not mistaken for navigation.
   const currentId = useRef<string | undefined>(undefined);
   const session = useRef(0);
@@ -139,7 +139,7 @@ export default function Dashboard() {
   const track = useCallback(
     (stored: StoredPost | undefined) => {
       currentId.current = stored?.id;
-      setPost(stored ? { id: stored.id, status: stored.status, approval: stored.approval, storedKey: contentKey(stored) } : undefined);
+      setPost(stored ? { id: stored.id, status: stored.status, scheduledFor: stored.scheduledFor, approval: stored.approval, storedKey: contentKey(stored) } : undefined);
       router.replace(stored ? `/?post=${encodeURIComponent(stored.id)}` : "/", { scroll: false });
     },
     [router],
@@ -170,7 +170,7 @@ export default function Dashboard() {
         const scheduled = (stored.status === "scheduled" || stored.status === "draft") && stored.scheduledFor ? new Date(stored.scheduledFor) : undefined;
         setLater(Boolean(scheduled)); setScheduledFor(scheduled ? toLocalInputValue(scheduled) : "");
         if (isEditable(stored.status)) {
-          setPost({ id: stored.id, status: stored.status, approval: stored.approval, storedKey: contentKey(stored) }); setStatus(undefined);
+          setPost({ id: stored.id, status: stored.status, scheduledFor: stored.scheduledFor, approval: stored.approval, storedKey: contentKey(stored) }); setStatus(undefined);
           return;
         }
         // A published, cancelled or in-flight post cannot change, so its content starts a new post instead.
@@ -220,8 +220,10 @@ export default function Dashboard() {
       const created = await callApi<StoredPost>("/drafts", { body: content });
       return planned ? callApi<StoredPost>(`/drafts/${encodeURIComponent(created.id)}`, { body: { scheduledFor: planned } }) : created;
     }
-    // A failed post keeps the time it was tried at unless a new one is picked.
-    const time = planned ?? (post.status === "failed" ? undefined : null);
+    // A failed post keeps the time it was tried at unless a new one is picked. So does a queued post whose
+    // time was left alone: the input has no seconds, and sending it back would count as rescheduling.
+    const untouched = later && post.status === "scheduled" && post.scheduledFor && scheduledFor === toLocalInputValue(new Date(post.scheduledFor));
+    const time = untouched ? undefined : (planned ?? (post.status === "failed" ? undefined : null));
     return callApi<StoredPost>(`/drafts/${encodeURIComponent(post.id)}`, { body: { ...content, scheduledFor: time } });
   };
 
@@ -267,7 +269,10 @@ export default function Dashboard() {
         const submitted = saved.approval?.status === "pending" ? saved : await callApi<StoredPost>(`/posts/${encodeURIComponent(saved.id)}/submit`, { method: "POST" });
         if (session.current !== activeSession) return;
         track(submitted);
-        setStatus({ message: "Submitted for approval. Once approved, it can be scheduled or published.", tone: "success", postsLink: true });
+        const message = submitted.status === "scheduled"
+          ? "Submitted for approval. It stays queued for its current time."
+          : "Submitted for approval. Once approved, it can be scheduled or published.";
+        setStatus({ message, tone: "success", postsLink: true });
         return;
       }
       if (when) {

@@ -47,6 +47,23 @@ test("reschedules a queued post by dragging it, keeping its time of day", async 
   await snap(page, "calendar-month");
 });
 
+test("keeps a draft dropped on today late in the evening on today", async ({ page, api }) => {
+  const draft = await post<Post>(api, "/drafts", { text: uniqueText("Late draft"), platforms: ["linkedin"] });
+  // Yesterday, so the browser's clock is never ahead of the signed-in session's expiry.
+  const late = new Date(Date.now() - 86_400_000);
+  late.setHours(23, 15, 0, 0);
+  await page.clock.setFixedTime(late);
+  await page.goto("/calendar");
+  await page
+    .getByRole("region", { name: "Drafts without a planned time" })
+    .getByRole("button", { name: draft.text })
+    .dragTo(page.getByRole("region", { name: dayLabel(late) }));
+  await expect(page.getByRole("status").first()).toContainText("It stays a draft");
+  late.setMinutes(59);
+  expect(await (await api.get(`/posts/${draft.id}`)).json()).toMatchObject({ status: "draft", scheduledFor: late.toISOString() });
+  await snap(page, "calendar-late-drop");
+});
+
 test("moves a post to an exact time without dragging, in the week view too", async ({ page, api }) => {
   const text = uniqueText("Moved by form");
   const { id } = await post<Post>(api, "/schedule", { text, platforms: ["linkedin"], scheduledFor: nextMonth(11).toISOString() });
@@ -97,6 +114,20 @@ test.describe("with a team", () => {
   // Members switch approvals on for the whole shared API, so they must be gone before the next test.
   test.afterEach(async ({ api }) => {
     for (const { id } of (await (await api.get("/members")).json()) as { id: string }[]) await post(api, `/members/${id}/remove`);
+  });
+
+  test("submits a post queued before approvals were on, keeping it queued", async ({ page, api }) => {
+    const text = uniqueText("Queued early");
+    const queued = await post<Post>(api, "/schedule", { text, platforms: ["linkedin"], scheduledFor: nextMonth(18).toISOString() });
+    await post(api, "/members", { name: "Rae", role: "reviewer" });
+    await page.goto("/posts");
+    const card = page.getByRole("article").filter({ hasText: text });
+    await card.getByRole("button", { name: "Submit for approval" }).click();
+    await expect(page.getByRole("status")).toContainText("It stays queued");
+    await snap(page, "queued-post-pending");
+    await card.getByRole("button", { name: "Approve" }).click();
+    await expect(page.getByRole("status")).toContainText("Post approved.");
+    expect(await (await api.get(`/posts/${queued.id}`)).json()).toMatchObject({ status: "scheduled", scheduledFor: queued.scheduledFor, approval: { status: "approved" } });
   });
 
   test("an editor submits, a reviewer asks for changes and then approves, and the editor schedules", async ({ page, api, browser }) => {

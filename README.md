@@ -342,7 +342,7 @@ response bodies are JSON.
 | `GET /posts`, `GET /posts/:id` | List posts (newest first) and inspect one with its per-platform attempts |
 | `POST /posts/:id/publish` | Publish a saved post now, optionally applying `{ text, media, platforms, platformOverrides }` first; returns `{ post, results }` |
 | `POST /posts/:id/cancel` | Cancel a draft, scheduled or failed post |
-| `POST /posts/:id/submit` | Submit a draft or failed post for approval |
+| `POST /posts/:id/submit` | Submit a draft, scheduled or failed post for approval |
 | `POST /posts/:id/review` | `{ decision: "approve" \| "reject", submittedAt, note? }`, where `submittedAt` is the post's `approval.at`, so a post that changed meanwhile answers 409 (reviewers and the admin) |
 | `GET /posts/:id/events` | The post's history: who created, edited, submitted, reviewed, scheduled, published or cancelled it |
 | `GET /analytics/:platform/:postId` | Metrics for a published post |
@@ -538,7 +538,10 @@ scheduling a post that was never saved, and so the MCP `publish_post` and
   time does not.
 - The admin may approve any post, their own included.
 - Posts already in the queue when approvals are switched on still publish at
-  their time; rescheduling one needs approval first.
+  their time; rescheduling one needs approval first. **Submit for approval**
+  on the Posts page keeps it queued while it is reviewed, and asking for changes
+  takes it out of the queue. Giving it a new time before it is approved makes it
+  a draft planned for that time.
 - A post's **History** records people's actions. What the worker did is in the
   post's per-platform results.
 
