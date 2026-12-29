@@ -281,7 +281,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (changes instanceof Error) return reply.code(400).send({ error: changes.message });
     const draft = await posts.update(request.params.id, changes);
     if (!draft) return reply.code(404).send({ error: "Draft not found" });
-    if (!isEditablePost(draft)) return reply.code(409).send({ error: draft.attempts?.some((attempt) => attempt.status === "pending" || attempt.status === "success")
+    if (!isEditablePost(draft, changes)) return reply.code(409).send({ error: draft.attempts?.some((attempt) => attempt.status === "pending" || attempt.status === "success")
       ? "Post content cannot be edited while publish attempts are pending or confirmed"
       : `Post is already ${draft.status}`, post: draft });
     return draft;
@@ -308,8 +308,13 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       // already claimed post is reported as a conflict instead.
       const scheduled = await posts.schedule(id, when, changes);
       if (!scheduled) return reply.code(404).send({ error: "Post not found" });
-      if (scheduled.status !== "scheduled") return reply.code(409).send({ error: `Post is already ${scheduled.status}`, post: scheduled });
-      return reply.code(201).send(scheduled);
+      if (!scheduled.scheduled) return reply.code(409).send({
+        error: ["draft", "scheduled", "failed"].includes(scheduled.post.status)
+          ? "Post content cannot be edited while publish attempts are pending or confirmed"
+          : `Post is already ${scheduled.post.status}`,
+        post: scheduled.post,
+      });
+      return reply.code(201).send(scheduled.post);
     }
     if (typeof body.text !== "string") return reply.code(400).send({ error: "text is required" });
     const textError = textLimitError(targets, body.text, changes.platformOverrides);

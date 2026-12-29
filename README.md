@@ -313,7 +313,7 @@ response bodies are JSON.
 | `GET /api/oauth/:platform/start` | Start connecting an account: redirects to the platform's consent screen, or returns `{ url }` when asked for JSON; optional `returnTo` dashboard URL |
 | `GET /api/oauth/:platform/callback` | OAuth callback (authenticated by its signed `state`) |
 | `GET /drafts`, `POST /drafts` | List drafts; save `{ text, media, platforms?, platformOverrides? }` as a draft |
-| `POST /drafts/:id` | Edit a draft, scheduled or failed post in place; fields left out keep their values (409 with the post once it is publishing, published or cancelled). A scheduled post must keep at least one platform and fit their text limits |
+| `POST /drafts/:id` | Edit a draft, scheduled or failed post in place; fields left out keep their values (409 with the post once it is publishing, published or cancelled, or if content changes while attempts are pending or confirmed). A scheduled post must keep at least one platform and fit their text limits |
 | `POST /media/validate` | Per-platform compatibility report for a draft's media |
 | `POST /publish` | Publish without saving a post; returns a per-platform `status` |
 | `POST /schedule` | Queue a post for the worker |
@@ -432,7 +432,7 @@ says so.
 
 | Route | Purpose |
 | --- | --- |
-| `POST /schedule` | Queue `{ text, media, platforms, platformOverrides?, scheduledFor }`, or `{ id, platforms, scheduledFor }` for a saved draft, scheduled or failed post — text, media or overrides left out keep their saved values |
+| `POST /schedule` | Queue `{ text, media, platforms, platformOverrides?, scheduledFor }`, or `{ id, platforms, scheduledFor }` for a saved draft, scheduled or failed post — text, media or overrides left out keep their saved values. Content changes conflict (409) while attempts are pending or confirmed; unchanged content may be rescheduled |
 | `GET /posts?status=scheduled` | List posts, optionally filtered by status |
 | `GET /posts/:id` | A post with its per-platform publish attempts and last error |
 | `POST /posts/:id/publish` | Publish a draft, scheduled or failed post now instead of waiting (409 once it is publishing, published or cancelled) |
@@ -460,8 +460,9 @@ worker cannot pick the post up mid-publish, and if the API dies before
 finishing, the expired lease hands the post to the worker. It goes through
 the same per-platform loop, so a retry skips platforms that already
 succeeded, but it is not retried with backoff: if any platform fails, the
-post is marked `FAILED` straight away for you to fix and retry. Requeuing a
-failed post with `POST /schedule` gives it a fresh set of attempts.
+post is marked `FAILED` straight away. Retry it unchanged, or copy it to edit
+when an attempt is pending or confirmed. Requeuing a failed post with
+`POST /schedule` gives it a fresh set of attempts.
 
 Errors stored on a post or an attempt are passed through `redactSecrets`, so
 tokens never reach the database or the API response.

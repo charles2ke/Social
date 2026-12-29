@@ -104,20 +104,35 @@ test("records a partial failure and retries only the platform that failed", asyn
   await expect(card.getByRole("button", { name: "Retry" })).toBeVisible();
   await snap(page, "posts-failed");
 
-  await card.getByRole("link", { name: "Edit" }).click();
+  await card.getByRole("link", { name: "View / reschedule" }).click();
   await expect(page.getByLabel("Post text")).toHaveValue(text);
+  await expect(page.getByLabel("Post text")).toHaveAttribute("readonly");
+  await expect(page.getByRole("checkbox", { name: "LinkedIn" })).toBeDisabled();
+  await expect(page.getByRole("region", { name: "Editing a saved post" })).toContainText("may duplicate");
+  let retryBody: string | null = "not called";
+  await page.route(`${apiOrigin}/posts/*/publish`, (route) => {
+    retryBody = route.request().postData();
+    return route.continue();
+  });
+  await page.getByRole("button", { name: "Publish now" }).click();
+  await expect(status).toContainText("Some platforms failed");
+  await expect(status.getByRole("listitem")).toHaveCount(1);
+  await expect(status.getByRole("listitem")).toContainText("Instagram");
+  expect(retryBody).toBeNull();
+  await page.unroute(`${apiOrigin}/posts/*/publish`);
+  await page.getByRole("button", { name: "Copy to new post" }).click();
+  await expect(page).not.toHaveURL(/\?post=/);
   await page.getByLabel("Media URL").fill("https://cdn.example.com/launch.png");
   await page.getByRole("button", { name: "Add media" }).click();
   await page.getByRole("button", { name: "Publish now" }).click();
 
   await expect(status).toContainText("Published.");
-  // LinkedIn already succeeded, so only Instagram was sent again.
-  await expect(status.getByRole("listitem")).toHaveCount(1);
-  await expect(status.getByRole("listitem")).toContainText("Instagram");
+  // The explicitly copied post is new, so it publishes to both platforms.
+  await expect(status.getByRole("listitem")).toHaveCount(2);
   await expect(page).not.toHaveURL(/\?post=/);
 
   await page.goto("/posts");
-  const published = page.getByRole("article").filter({ hasText: text });
+  const published = page.getByRole("article").filter({ hasText: text }).filter({ hasText: "1 attachment" });
   await expect(published).toContainText("Published");
   await expect(published.getByRole("listitem")).toHaveText(["LinkedIn published", "Instagram published"]);
   await expect(published).toContainText("1 attachment");
@@ -127,6 +142,69 @@ test("records a partial failure and retries only the platform that failed", asyn
   await expect(page.getByRole("status")).toContainText("That post is published, so it was copied into a new post.");
   await expect(page.getByLabel("Post text")).toHaveValue(text);
   await expect(page).not.toHaveURL(/\?post=/);
+});
+
+test("keeps edits as a new post when a stale save meets a payload lock", async ({ page }) => {
+  const post = {
+    id: "stale-edit", text: "Original text", media: [], platforms: ["linkedin"], status: "failed",
+    createdAt: new Date().toISOString(), attempts: [{ platform: "linkedin", status: "failed" }],
+  };
+  const locked = { ...post, attempts: [{ platform: "linkedin", status: "success" }] };
+  let publishes = 0;
+  await page.route(`${apiOrigin}/posts/${post.id}`, (route) => route.fulfill({ json: post }));
+  await page.route(`${apiOrigin}/drafts/${post.id}`, (route) => route.fulfill({
+    status: 409, json: { error: "Post content cannot be edited", post: locked },
+  }));
+  await page.route(`${apiOrigin}/posts/*/publish`, (route) => { publishes += 1; return route.abort(); });
+  await page.goto(`/?post=${post.id}`);
+  await expect(page.getByLabel("Post text")).toHaveValue(post.text);
+  await page.getByLabel("Post text").fill("Unsaved edits");
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByRole("status")).toContainText("your edits are kept here as a new post");
+  await expect(page.getByLabel("Post text")).toHaveValue("Unsaved edits");
+  await expect(page.getByLabel("Post text")).not.toHaveAttribute("readonly");
+  await expect(page).not.toHaveURL(/\?post=/);
+  expect(publishes).toBe(0);
+});
+
+test("locks retained outcomes on any platform and reschedules the unchanged payload", async ({ page }) => {
+  const post = {
+    id: "locked-scheduled", text: "Locked payload", media: [{ url: "https://cdn.example.com/photo.png", kind: "image", altText: "Photo" }],
+    platforms: ["linkedin"], platformOverrides: { linkedin: { text: "Custom text" } }, status: "scheduled",
+    scheduledFor: new Date(Date.now() + 86_400_000).toISOString(), createdAt: new Date().toISOString(),
+    attempts: [{ platform: "instagram", status: "pending" }],
+  };
+  let scheduleBody: unknown;
+  let publishes = 0;
+  await page.route(`${apiOrigin}/posts`, (route) => route.fulfill({ json: [post] }));
+  await page.route(`${apiOrigin}/posts/${post.id}`, (route) => route.fulfill({ json: post }));
+  await page.route(`${apiOrigin}/schedule`, (route) => {
+    scheduleBody = route.request().postDataJSON();
+    return route.fulfill({ status: 201, json: { ...post, scheduledFor: (scheduleBody as { scheduledFor: string }).scheduledFor } });
+  });
+  await page.route(`${apiOrigin}/posts/*/publish`, (route) => { publishes += 1; return route.abort(); });
+  await page.goto("/posts");
+  const card = page.getByRole("article").filter({ hasText: post.text });
+  await expect(card.getByRole("link", { name: "Edit" })).toHaveCount(0);
+  await expect(card.getByRole("link", { name: "Copy to new post" })).toBeVisible();
+  await card.getByRole("link", { name: "View / reschedule" }).click();
+  await expect(page.getByLabel("LinkedIn text")).toHaveAttribute("readonly");
+  await expect(page.getByRole("button", { name: "Remove attachment" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Select all" })).toBeDisabled();
+  const date = new Date(Date.now() + 2 * 86_400_000);
+  await page.getByLabel("Publish at").fill(toLocalInputValue(date));
+  await page.getByRole("button", { name: "Update schedule" }).click();
+  await expect(page.getByRole("status")).toContainText("Saved for");
+  expect(scheduleBody).toEqual({ id: post.id, platforms: post.platforms, scheduledFor: new Date(toLocalInputValue(date)).toISOString() });
+
+  await page.goto("/posts");
+  await card.getByRole("link", { name: "Copy to new post" }).click();
+  await expect(page.getByLabel("Post text")).toHaveValue(post.text);
+  await expect(page.getByLabel("Post text")).not.toHaveAttribute("readonly");
+  await expect(page.getByLabel("LinkedIn text")).toHaveValue("Custom text");
+  await expect(page.getByLabel("Schedule for later")).not.toBeChecked();
+  await expect(page).not.toHaveURL(/\?post=/);
+  expect(publishes).toBe(0);
 });
 
 test("warns when publishing has an unconfirmed platform outcome", async ({ page }) => {

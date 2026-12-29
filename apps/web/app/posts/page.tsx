@@ -11,6 +11,7 @@ import {
   canFinalize,
   errorMessage,
   isEditable,
+  isPayloadLocked,
   reconciliationGuideUrl,
   remainingPlatforms,
   type PostStatus,
@@ -261,8 +262,13 @@ export default function PostsPage() {
                     {isEditable(post.status) ? (
                       <>
                         <Link href={`/?post=${encodeURIComponent(post.id)}`} className="btn-ghost px-3 py-1.5 text-xs">
-                          <PencilIcon width={14} height={14} /> Edit
+                          <PencilIcon width={14} height={14} /> {isPayloadLocked(post) ? "View / reschedule" : "Edit"}
                         </Link>
+                        {isPayloadLocked(post) ? (
+                          <Link href={`/?post=${encodeURIComponent(post.id)}&copy=1`} className="btn-ghost px-3 py-1.5 text-xs">
+                            <CopyIcon width={14} height={14} /> Copy to new post
+                          </Link>
+                        ) : null}
                         <button
                           type="button"
                           className="btn-primary px-3 py-1.5 text-xs"
@@ -301,6 +307,9 @@ export default function PostsPage() {
                   <p className="text-xs text-ink-muted">
                     {post.media.length} attachment{post.media.length === 1 ? "" : "s"}
                   </p>
+                ) : null}
+                {isEditable(post.status) && isPayloadLocked(post) ? (
+                  <p className="text-xs text-ink-muted">Content is locked by a pending or confirmed delivery. Copy to edit; publishing a copy may duplicate previous deliveries.</p>
                 ) : null}
                 {post.platforms.length > 0 ? (
                   <ul className="flex flex-wrap gap-2" aria-label="Platforms">

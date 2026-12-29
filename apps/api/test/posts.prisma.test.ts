@@ -19,6 +19,84 @@ beforeEach(async () => {
 const published = async (platform: PlatformId) => ({ platformPostId: `${platform}-1`, publishedAt: new Date() });
 
 describe("Postgres post repository", () => {
+  it.each(["SUCCESS", "PENDING"] as const)("checks normalized content and schedule conflicts with a %s attempt", async (status) => {
+    const when = new Date("2026-01-03T00:00:00.000Z");
+    const row = await prisma.post.create({
+      data: {
+        content: "original", status: "SCHEDULED", scheduledFor: when,
+        platforms: ["LINKEDIN", "FACEBOOK"],
+        mediaUrls: [{ url: "https://example.com/a.jpg", kind: "image", altText: "" }],
+        platformOverrides: { linkedin: { text: "LinkedIn" }, facebook: { text: "Facebook" } },
+        attempts: { create: [{ platform: "LINKEDIN", status }, { platform: "FACEBOOK", status: "FAILED" }] },
+      },
+    });
+    const unchanged = {
+      text: "original", media: [{ kind: "image" as const, url: "https://example.com/a.jpg" }],
+      platforms: ["linkedin", "facebook"] as PlatformId[],
+      platformOverrides: { facebook: { text: "Facebook" }, linkedin: { text: "LinkedIn" } },
+    };
+    expect(await posts.update(row.id, unchanged)).toMatchObject({ status: "scheduled" });
+    const next = new Date("2026-01-04T00:00:00.000Z");
+    expect(await posts.schedule(row.id, next, unchanged)).toMatchObject({ scheduled: true, post: { scheduledFor: next.toISOString() } });
+    for (const changes of [
+      { text: "changed" },
+      { media: [{ url: "https://example.com/b.jpg", kind: "image" as const }] },
+      { platforms: ["facebook"] as PlatformId[] },
+      { platformOverrides: {} },
+    ]) {
+      expect(await posts.schedule(row.id, when, changes)).toMatchObject({ scheduled: false, post: { status: "scheduled", scheduledFor: next.toISOString() } });
+      expect(await posts.update(row.id, changes)).toMatchObject({ text: "original", scheduledFor: next.toISOString() });
+      expect(await posts.publishNow(row.id, { publish: vi.fn(published) }, changes)).toMatchObject({ claimed: false });
+    }
+    const retry = vi.fn(published);
+    expect(await posts.publishNow(row.id, { publish: retry }, unchanged)).toMatchObject({ claimed: true });
+    expect(retry.mock.calls.map(([platform]) => platform)).toEqual(["facebook"]);
+  });
+
+  it("allows empty overrides when none are stored", async () => {
+    const row = await prisma.post.create({
+      data: { content: "hello", status: "FAILED", platforms: ["LINKEDIN"],
+        attempts: { create: { platform: "LINKEDIN", status: "PENDING" } } },
+    });
+    expect(await posts.schedule(row.id, new Date(), { platformOverrides: {} })).toMatchObject({ scheduled: true });
+    expect(await posts.publishNow(row.id, { publish: vi.fn(published) }, { platformOverrides: {} })).toMatchObject({ claimed: true });
+  });
+
+  it("evaluates payload equality against the locked, committed post", async () => {
+    const row = await prisma.post.create({ data: {
+      content: "original", status: "SCHEDULED", platforms: ["LINKEDIN"], scheduledFor: new Date("2026-01-01T00:00:00Z"),
+      attempts: { create: { platform: "LINKEDIN", status: "SUCCESS" } },
+    } });
+    let release = () => {};
+    let ready: (pid: number) => void = () => {};
+    const locked = new Promise<number>((resolve) => { ready = resolve; });
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const concurrent = prisma.$transaction(async (tx) => {
+      const [{ pid }] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+      await tx.post.update({ where: { id: row.id }, data: { content: "concurrent" } });
+      ready(pid);
+      await hold;
+    });
+    const pid = await locked;
+    const scheduling = posts.schedule(row.id, new Date("2026-02-01T00:00:00Z"), { text: "original" });
+    try {
+      const deadline = Date.now() + 3000;
+      let blocked = false;
+      while (Date.now() < deadline) {
+        const rows = await prisma.$queryRaw<{ blocked: boolean }[]>`
+          SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ${pid} = ANY(pg_blocking_pids(pid))) AS blocked
+        `;
+        if (rows[0].blocked) { blocked = true; break; }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(blocked).toBe(true);
+    } finally {
+      release();
+      await concurrent;
+    }
+    expect(await scheduling).toMatchObject({ scheduled: false, post: { text: "concurrent", scheduledFor: "2026-01-01T00:00:00.000Z" } });
+  });
+
   it("checks current selected targets after waiting for a concurrent edit", async () => {
     const row = await prisma.post.create({
       data: {
@@ -210,7 +288,7 @@ describe("Postgres post repository", () => {
 
     const scheduled = await posts.schedule(row.id, new Date(Date.now() + 60_000));
 
-    expect(scheduled?.status).toBe("scheduled");
+    expect(scheduled).toMatchObject({ scheduled: true, post: { status: "scheduled" } });
     expect((await prisma.post.findUniqueOrThrow({ where: { id: row.id } })).attemptCount).toBe(0);
   });
 
@@ -225,7 +303,7 @@ describe("Postgres post repository", () => {
     expect(await posts.get(post.id)).toMatchObject({ scheduledFor: scheduledFor.toISOString(), nextAttemptAt });
     expect(await posts.list("scheduled")).toMatchObject([{ id: post.id, nextAttemptAt }]);
     const rescheduled = await posts.schedule(post.id, new Date("2026-01-03T00:00:00.000Z"));
-    expect(rescheduled?.nextAttemptAt).toBeUndefined();
+    expect(rescheduled?.post.nextAttemptAt).toBeUndefined();
   });
 
   it("stores per-platform text and publishes it with the post", async () => {

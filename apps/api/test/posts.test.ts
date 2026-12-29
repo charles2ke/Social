@@ -21,6 +21,57 @@ describe("publish outcome classification", () => {
 });
 
 describe("post repository", () => {
+  it.each(["success", "pending"] as const)("permits unchanged payloads but rejects mutations with a %s outcome", async (outcome) => {
+    const posts = createMemoryPostRepository();
+    const input = {
+      text: "original",
+      media: [{ url: "https://example.com/a.jpg", kind: "image" as const, altText: "" }],
+      platforms: ["linkedin", "facebook"] as PlatformId[],
+      platformOverrides: { linkedin: { text: "LinkedIn" }, facebook: { text: "Facebook" } },
+    };
+    const post = await posts.create(input);
+    await posts.publishNow(post.id, { publish: async (platform) => {
+      if (platform === "facebook") throw new Error("failed");
+      if (outcome === "pending") throw new DOMException("timeout", "TimeoutError");
+      return published(platform);
+    } });
+    const unchanged = {
+      ...input,
+      media: [{ kind: "image" as const, url: input.media[0].url }],
+      platformOverrides: { facebook: { text: "Facebook" }, linkedin: { text: "LinkedIn" } },
+    };
+    expect(await posts.update(post.id, unchanged)).toMatchObject({ status: "failed" });
+    const when = new Date(Date.now() + 60_000);
+    expect(await posts.schedule(post.id, when, unchanged)).toMatchObject({ scheduled: true, post: { scheduledFor: when.toISOString() } });
+    for (const changes of [
+      { text: "changed" },
+      { media: [{ url: "https://example.com/b.jpg", kind: "image" as const }] },
+      { platforms: ["facebook"] as PlatformId[] },
+      { platformOverrides: {} },
+    ]) {
+      expect(await posts.schedule(post.id, new Date(when.getTime() + 1000), changes)).toMatchObject({
+        scheduled: false, post: { status: "scheduled", scheduledFor: when.toISOString() },
+      });
+      expect(await posts.update(post.id, changes)).toMatchObject({ text: "original", scheduledFor: when.toISOString() });
+      expect(await posts.publishNow(post.id, { publish: vi.fn(published) }, changes)).toMatchObject({ claimed: false });
+    }
+    const retry = vi.fn(published);
+    const result = await posts.publishNow(post.id, { publish: retry }, unchanged);
+    expect(result?.claimed).toBe(true);
+    expect(retry.mock.calls.map(([platform]) => platform)).toEqual(["facebook"]);
+  });
+
+  it("treats omitted and empty overrides as equivalent for a retry", async () => {
+    const posts = createMemoryPostRepository();
+    const post = await posts.create({ text: "hello", platforms: ["linkedin", "facebook"] });
+    await posts.publishNow(post.id, { publish: async (platform) => {
+      if (platform === "facebook") throw new Error("failed");
+      return published(platform);
+    } });
+    expect(await posts.schedule(post.id, new Date(), { platformOverrides: {} })).toMatchObject({ scheduled: true });
+    expect(await posts.publishNow(post.id, { publish: vi.fn(published) }, { platformOverrides: {} })).toMatchObject({ claimed: true });
+  });
+
   it("refuses finalization for empty, failed, or terminal posts", async () => {
     const posts = createMemoryPostRepository();
     const empty = await posts.create({ text: "empty" });
@@ -37,7 +88,7 @@ describe("post repository", () => {
     const draft = await posts.create({ text: "original", platforms: ["linkedin"] });
     await posts.publishNow(draft.id, { publish: async () => { throw new DOMException("provider stalled", "TimeoutError"); } });
     expect(await posts.update(draft.id, { text: "edited" })).toMatchObject({ text: "original", status: "failed" });
-    expect(await posts.schedule(draft.id, new Date(Date.now() + 60_000), { platforms: ["facebook"] })).toMatchObject({ platforms: ["linkedin"], status: "failed" });
+    expect(await posts.schedule(draft.id, new Date(Date.now() + 60_000), { platforms: ["facebook"] })).toMatchObject({ scheduled: false, post: { platforms: ["linkedin"], status: "failed" } });
     expect(await posts.publishNow(draft.id, {
       publish: async () => { throw new Error("should not publish"); },
     }, { text: "edited" })).toMatchObject({ claimed: false, post: { text: "original", status: "failed" } });
@@ -88,7 +139,7 @@ describe("post repository", () => {
 
     const scheduled = await posts.schedule(draft.id, when);
 
-    expect(scheduled).toMatchObject({ id: draft.id, status: "scheduled", scheduledFor: when.toISOString() });
+    expect(scheduled).toMatchObject({ scheduled: true, post: { id: draft.id, status: "scheduled", scheduledFor: when.toISOString() } });
   });
 
   it("keeps existing media on a text-only update", async () => {
@@ -112,7 +163,7 @@ describe("post repository", () => {
     const post = await posts.create({ text: "hello", platforms: ["linkedin"], scheduledFor: new Date() });
     await posts.cancel(post.id);
 
-    expect(await posts.schedule(post.id, new Date(Date.now() + 60_000))).toMatchObject({ status: "cancelled" });
+    expect(await posts.schedule(post.id, new Date(Date.now() + 60_000))).toMatchObject({ scheduled: false, post: { status: "cancelled" } });
   });
 
   it("returns undefined for an unknown id", async () => {

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { adapters, redactSecrets, textProblems, type MediaAttachment, type PlatformId, type PlatformOverrides, type PostDraft } from "@social/core";
 import type { Prisma } from "@social/db";
 import { hasOverrides, storedOverrides } from "./overrides.js";
@@ -45,6 +46,7 @@ export type PublishNowResult =
   | { claimed: false; post: StoredPost };
 
 export type FinalizeResult = { finalized: boolean; post: StoredPost };
+export type ScheduleResult = { scheduled: boolean; post: StoredPost };
 
 export type ReconciliationInput =
   | { outcome: "published"; externalPostId: string; expectedAttempt: string }
@@ -61,10 +63,10 @@ export interface PostRepository {
   update(id: string, changes: Partial<PostInput>): Promise<StoredPost | undefined>;
   /**
    * Moves a draft (or an already scheduled post) into the worker's queue,
-   * applying `changes` in the same transition. Returns the post unchanged when
-   * its status does not allow scheduling, so the caller can report a conflict.
+   * applying `changes` in the same transition. Reports a conflict explicitly
+   * when the transition or requested content changes are not allowed.
    */
-  schedule(id: string, scheduledFor: Date, changes?: Partial<PostInput>): Promise<StoredPost | undefined>;
+  schedule(id: string, scheduledFor: Date, changes?: Partial<PostInput>): Promise<ScheduleResult | undefined>;
   /** Returns the post unchanged when it is already claimed or terminal. */
   cancel(id: string): Promise<StoredPost | undefined>;
   /** Resolves a pending publish attempt only when its reconciliation token is current. */
@@ -92,18 +94,21 @@ const cancellable = new Set<PostStatus>(["draft", "scheduled", "failed"]);
 const editable = new Set<PostStatus>(["draft", "scheduled", "failed"]);
 export const isEditable = (status: PostStatus) => editable.has(status);
 
-const hasAffectedChanges = (changes: Partial<PostInput> | undefined) =>
-  changes?.text !== undefined ||
-  changes?.media !== undefined ||
-  changes?.platforms !== undefined ||
-  changes?.platformOverrides !== undefined;
+const hasAffectedChanges = (post: StoredPost, changes: Partial<PostInput> = {}) => {
+  const media = (items: MediaAttachment[]) => items.map(({ url, kind, altText }) =>
+    ({ url, kind, ...(altText ? { altText } : {}) }));
+  return (changes.text !== undefined && changes.text !== post.text) ||
+    (changes.media !== undefined && !isDeepStrictEqual(media(changes.media), media(post.media))) ||
+    (changes.platforms !== undefined && !isDeepStrictEqual(changes.platforms, post.platforms)) ||
+    (changes.platformOverrides !== undefined && !isDeepStrictEqual(storedOverrides(changes.platformOverrides), storedOverrides(post.platformOverrides)));
+};
 
 const retainsPublishOutcome = (post: StoredPost) =>
   post.attempts?.some((attempt) => attempt.status === "pending" || attempt.status === "success") ?? false;
 
-/** A post may be edited only while no platform delivery is pending or already confirmed. */
-export const isEditablePost = (post: StoredPost) =>
-  isEditable(post.status) && !retainsPublishOutcome(post);
+/** Delivery outcomes forbid content mutations, but not unchanged payloads. */
+export const isEditablePost = (post: StoredPost, changes: Partial<PostInput> = {}) =>
+  isEditable(post.status) && !(retainsPublishOutcome(post) && hasAffectedChanges(post, changes));
 
 const canFinalize = (post: StoredPost) =>
   schedulable.has(post.status) && post.platforms.length > 0 &&
@@ -170,7 +175,7 @@ export function createMemoryPostRepository(): PostRepository {
       const post = posts.get(id);
       if (!post) return undefined;
       if (!editable.has(post.status)) return post;
-      if (retainsPublishOutcome(post) && hasAffectedChanges(changes)) return post;
+      if (retainsPublishOutcome(post) && hasAffectedChanges(post, changes)) return post;
       const updated = {
         ...withChanges(post, changes),
         ...(changes.scheduledFor !== undefined ? { scheduledFor: changes.scheduledFor.toISOString() } : {}),
@@ -181,11 +186,12 @@ export function createMemoryPostRepository(): PostRepository {
     async schedule(id, scheduledFor, changes) {
       const post = posts.get(id);
       if (!post) return undefined;
-      if (!schedulable.has(post.status)) return post;
-      if (retainsPublishOutcome(post) && hasAffectedChanges(changes)) return post;
+      if (!schedulable.has(post.status) || (retainsPublishOutcome(post) && hasAffectedChanges(post, changes))) {
+        return { scheduled: false, post };
+      }
       const updated = { ...withChanges(post, changes), status: "scheduled" as const, scheduledFor: scheduledFor.toISOString() };
       validatePublishable(updated);
-      return put(updated);
+      return { scheduled: true, post: put(updated) };
     },
     async cancel(id) {
       const post = posts.get(id);
@@ -206,7 +212,7 @@ export function createMemoryPostRepository(): PostRepository {
       const post = posts.get(id);
       if (!post) return undefined;
       if (!schedulable.has(post.status)) return { claimed: false, post };
-      if (retainsPublishOutcome(post) && hasAffectedChanges(changes)) return { claimed: false, post };
+      if (retainsPublishOutcome(post) && hasAffectedChanges(post, changes)) return { claimed: false, post };
       // Claimed synchronously, before the first await, so a concurrent request sees "publishing" and is refused.
       const merged = withChanges(post, changes);
       validatePublishable(merged);
@@ -363,7 +369,7 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
         if (!row) return undefined;
         const post = toPost(row);
         if (!editable.has(post.status)) return post;
-        if (retainsPublishOutcome(post) && hasAffectedChanges(changes)) return post;
+        if (retainsPublishOutcome(post) && hasAffectedChanges(post, changes)) return post;
         if (post.status === "scheduled") validatePublishable(withChanges(post, changes));
         const updated = await tx.post.update({
           where: { id },
@@ -382,8 +388,9 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
       return withLockedPost(id, async (tx, row) => {
         if (!row) return undefined;
         const post = toPost(row);
-        if (!schedulable.has(post.status)) return post;
-        if (retainsPublishOutcome(post) && hasAffectedChanges(changes)) return post;
+        if (!schedulable.has(post.status) || (retainsPublishOutcome(post) && hasAffectedChanges(post, changes))) {
+          return { scheduled: false, post };
+        }
         validatePublishable(withChanges(post, changes));
         const updated = await tx.post.update({
           where: { id },
@@ -398,7 +405,7 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
           },
           include: { attempts: true },
         });
-        return toPost(updated);
+        return { scheduled: true, post: toPost(updated) };
       });
     },
     async cancel(id) {
@@ -432,7 +439,7 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
         if (!row) return undefined;
         const post = toPost(row);
         if (!schedulable.has(post.status)) return { claimed: false as const, post };
-        if (retainsPublishOutcome(post) && hasAffectedChanges(changes)) return { claimed: false as const, post };
+        if (retainsPublishOutcome(post) && hasAffectedChanges(post, changes)) return { claimed: false as const, post };
         validatePublishable(withChanges(post, changes));
         const claimed = await claimPost(tx, id, `api-${randomUUID()}`, { data: contentChanges(changes) });
         if (!claimed) throw new Error("Post claim failed while locked");

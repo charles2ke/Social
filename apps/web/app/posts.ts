@@ -28,6 +28,10 @@ export type PublishNowResponse = { post: StoredPost; results: PublishResult[] };
 /** Draft, scheduled and failed posts can still be edited, published or cancelled; the rest are in flight or done. */
 export const isEditable = (status: PostStatus) => status === "draft" || status === "scheduled" || status === "failed";
 
+/** Any retained delivery outcome locks the entire saved payload, even for an unselected platform. */
+export const isPayloadLocked = (post: StoredPost) =>
+  post.attempts?.some((attempt) => attempt.status === "pending" || attempt.status === "success") ?? false;
+
 export const statusMeta: Record<PostStatus, { label: string; className: string }> = {
   draft: { label: "Draft", className: "" },
   scheduled: { label: "Scheduled", className: "border-sky-500/40 bg-sky-500/10 text-sky-600 dark:text-sky-300" },

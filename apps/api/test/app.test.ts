@@ -29,6 +29,29 @@ async function setup(options: { env?: Record<string, string>; posts?: PostReposi
 }
 
 describe("concurrent post validation", () => {
+  it("reports a schedule content conflict even when the post remains scheduled", async () => {
+    const repository = createMemoryPostRepository();
+    const post = await repository.create({ text: "hello", media: [{ url: "https://example.com/a.jpg", kind: "image" }], platforms: ["linkedin", "facebook"] });
+    await repository.publishNow(post.id, { publish: async (platform) => {
+      if (platform === "facebook") throw new Error("failed");
+      return { platformPostId: "confirmed", publishedAt: new Date() };
+    } });
+    const app = await setup({ posts: repository });
+    const original = new Date("2026-01-01T00:00:00Z").toISOString();
+    const next = new Date("2026-01-02T00:00:00Z").toISOString();
+    const unchanged = { text: "hello", mediaUrls: ["https://example.com/a.jpg"], platforms: ["linkedin", "facebook"], platformOverrides: {} };
+    expect((await app.inject({ method: "POST", url: `/drafts/${post.id}`, headers: auth, payload: unchanged })).statusCode).toBe(200);
+    expect((await app.inject({ method: "POST", url: "/schedule", headers: auth, payload: { id: post.id, scheduledFor: original, ...unchanged } })).statusCode).toBe(201);
+    const conflict = await app.inject({ method: "POST", url: "/schedule", headers: auth, payload: { id: post.id, scheduledFor: next, ...unchanged, text: "changed" } });
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.json().post).toMatchObject({ status: "scheduled", text: "hello", scheduledFor: original });
+    expect((await app.inject({ method: "POST", url: `/drafts/${post.id}`, headers: auth, payload: { text: "changed" } })).statusCode).toBe(409);
+    const retry = await app.inject({ method: "POST", url: `/posts/${post.id}/publish`, headers: auth, payload: unchanged });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json().results).toMatchObject([{ platform: "facebook", status: "published" }]);
+    await app.close();
+  });
+
   it.each(["update", "schedule", "publish"] as const)("validates the latest state at %s and returns 400", async (operation) => {
     const repository = createMemoryPostRepository();
     const post = await repository.create({ text: "short", platforms: ["linkedin"] });
