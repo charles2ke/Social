@@ -1,7 +1,9 @@
 import { buildApp } from "./app.js";
 import { createAccountRepository } from "./accounts.js";
+import { createAnalyticsRepository } from "./analytics.js";
 import { loadConfig, type ApiConfig } from "./config.js";
 import { stringEnv } from "./env.js";
+import { createMemberRepository } from "./members.js";
 import { createPostRepository } from "./posts.js";
 import { createPublisher } from "./publisher.js";
 
@@ -23,6 +25,8 @@ const app = await buildApp({
   accounts,
   posts,
   publisher,
+  members: await createMemberRepository(),
+  analytics: await createAnalyticsRepository(),
   ...(usesDatabase
     ? {
         checkDatabase: async () => {
