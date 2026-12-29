@@ -22,7 +22,7 @@ import { createSessions, presentedCredential, secretsMatch } from "./auth.js";
 import type { ApiConfig } from "./config.js";
 import { createOAuthStates } from "./oauth-state.js";
 import { hasOverrides, parsePlatformOverrides } from "./overrides.js";
-import { isEditablePost, PostValidationError, type PostInput, type PostPublisher, type PostRepository, type PostStatus } from "./posts.js";
+import { isEditable, isEditablePost, PostValidationError, type PostInput, type PostPublisher, type PostRepository, type PostStatus } from "./posts.js";
 import { isUnknownPublishError } from "./publish-outcome.js";
 import type { Publisher } from "./publisher.js";
 
@@ -281,9 +281,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (changes instanceof Error) return reply.code(400).send({ error: changes.message });
     const draft = await posts.update(request.params.id, changes);
     if (!draft) return reply.code(404).send({ error: "Draft not found" });
-    if (!isEditablePost(draft, changes)) return reply.code(409).send({ error: draft.attempts?.some((attempt) => attempt.status === "pending" || attempt.status === "success")
-      ? "Post content cannot be edited while publish attempts are pending or confirmed"
-      : `Post is already ${draft.status}`, post: draft });
+    if (!isEditable(draft.status)) return reply.code(409).send({ error: `Post is already ${draft.status}`, post: draft });
+    if (!isEditablePost(draft, changes)) return reply.code(409).send({
+      error: "Post content cannot be edited while publish attempts are pending or confirmed",
+      post: draft,
+    });
     return draft;
   });
 
@@ -366,7 +368,12 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (changes instanceof Error) return reply.code(400).send({ error: changes.message });
     const published = await posts.publishNow(request.params.id, postPublisher, changes);
     if (!published) return reply.code(404).send({ error: "Post not found" });
-    if (!published.claimed) return reply.code(409).send({ error: `Post is already ${published.post.status}`, post: published.post });
+    if (!published.claimed) return reply.code(409).send({
+      error: isEditable(published.post.status)
+        ? "Post content cannot be edited while publish attempts are pending or confirmed"
+        : `Post is already ${published.post.status}`,
+      post: published.post,
+    });
     return { post: published.post, results: published.results };
   });
   /** Finalizes confirmed targets without making any provider requests. */

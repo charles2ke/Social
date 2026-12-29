@@ -88,6 +88,7 @@ export default function Dashboard() {
   const [later, setLater] = useState(false);
   const [scheduledFor, setScheduledFor] = useState("");
   const [busy, setBusy] = useState<Action | undefined>(undefined);
+  const contentReadOnly = payloadLocked || busy === "publishing";
 
   useLayoutEffect(() => () => { session.current += 1; currentId.current = undefined; }, []);
 
@@ -351,7 +352,7 @@ export default function Dashboard() {
           <textarea
             aria-label="Post text"
             value={text}
-            readOnly={payloadLocked}
+            readOnly={contentReadOnly}
             onChange={(event) => setText(event.target.value)}
             placeholder="Share an update…"
             required={media.length === 0}
@@ -396,7 +397,7 @@ export default function Dashboard() {
                         <button
                           type="button"
                           className="btn-ghost px-2 py-1 text-xs"
-                          disabled={payloadLocked}
+                          disabled={contentReadOnly}
                           onClick={() => setOverrides((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== platform)))}
                         >
                           <TrashIcon width={12} height={12} /> Use the main text
@@ -405,7 +406,7 @@ export default function Dashboard() {
                       <textarea
                         id={`override-${platform}`}
                         value={overrides[platform]}
-                        readOnly={payloadLocked}
+                        readOnly={contentReadOnly}
                         onChange={(event) => setOverrides((current) => ({ ...current, [platform]: event.target.value }))}
                         placeholder={`Leave empty to post the main text on ${label}`}
                         className="field min-h-24 resize-y leading-relaxed"
@@ -421,7 +422,7 @@ export default function Dashboard() {
                       key={platform}
                       type="button"
                       className="btn-ghost px-3 py-1.5 text-xs"
-                      disabled={payloadLocked}
+                      disabled={contentReadOnly}
                       // Starts from the main text, which is usually the thing to trim.
                       onClick={() => setOverrides((current) => ({ ...current, [platform]: text }))}
                     >
@@ -443,7 +444,7 @@ export default function Dashboard() {
               Media URL
               <input
                 type="url"
-                disabled={payloadLocked}
+                disabled={contentReadOnly}
                 value={mediaUrl}
                 onChange={(event) => setMediaUrl(event.target.value)}
                 onKeyDown={mediaKeyDown}
@@ -455,7 +456,7 @@ export default function Dashboard() {
               Alt text
               <input
                 type="text"
-                disabled={payloadLocked}
+                disabled={contentReadOnly}
                 value={altText}
                 onChange={(event) => setAltText(event.target.value)}
                 onKeyDown={mediaKeyDown}
@@ -464,7 +465,7 @@ export default function Dashboard() {
               />
             </label>
           </div>
-          <button type="button" onClick={addMedia} className="btn-ghost" disabled={payloadLocked}>
+          <button type="button" onClick={addMedia} className="btn-ghost" disabled={contentReadOnly}>
             <PlusIcon width={16} height={16} /> Add media
           </button>
 
@@ -483,7 +484,7 @@ export default function Dashboard() {
                   </div>
                   <button
                     type="button"
-                    disabled={payloadLocked}
+                    disabled={contentReadOnly}
                     onClick={() => setMedia((items) => items.filter((existing) => existing.url !== item.url))}
                     className="btn-ghost px-2 py-2"
                     title={`Remove ${item.url}`}
@@ -514,10 +515,10 @@ export default function Dashboard() {
               Publish to <span className="text-sm font-normal text-ink-muted">({selected.length} selected)</span>
             </h2>
             <div className="flex gap-2">
-              <button type="button" className="btn-ghost px-3 py-1.5 text-xs" disabled={payloadLocked} onClick={() => setSelected([...publishablePlatformIds])}>
+              <button type="button" className="btn-ghost px-3 py-1.5 text-xs" disabled={contentReadOnly} onClick={() => setSelected([...publishablePlatformIds])}>
                 Select all
               </button>
-              <button type="button" className="btn-ghost px-3 py-1.5 text-xs" onClick={() => setSelected([])} disabled={payloadLocked || selected.length === 0}>
+              <button type="button" className="btn-ghost px-3 py-1.5 text-xs" onClick={() => setSelected([])} disabled={contentReadOnly || selected.length === 0}>
                 Clear
               </button>
             </div>
@@ -544,7 +545,7 @@ export default function Dashboard() {
                     type="checkbox"
                     className="sr-only"
                     checked={checked}
-                    disabled={unsupported || payloadLocked}
+                    disabled={unsupported || contentReadOnly}
                     onChange={() =>
                       setSelected((items) => (items.includes(platform) ? items.filter((item) => item !== platform) : [...items, platform]))
                     }
@@ -564,7 +565,7 @@ export default function Dashboard() {
           </div>
           <div className="space-y-3 border-t border-edge pt-4">
             <label className="flex items-center gap-2 text-sm font-medium">
-              <input type="checkbox" checked={later} onChange={(event) => setLater(event.target.checked)} className="h-4 w-4 accent-brand" />
+              <input type="checkbox" checked={later} disabled={busy === "publishing"} onChange={(event) => setLater(event.target.checked)} className="h-4 w-4 accent-brand" />
               <ClockIcon width={16} height={16} className="text-ink-muted" />
               Schedule for later
             </label>
@@ -574,6 +575,7 @@ export default function Dashboard() {
                 <input
                   type="datetime-local"
                   value={scheduledFor}
+                  disabled={busy === "publishing"}
                   min={toLocalInputValue(new Date())}
                   onChange={(event) => setScheduledFor(event.target.value)}
                   className="field mt-1 font-normal"

@@ -59,9 +59,25 @@ export class ConfigurationError extends Error {
   }
 }
 
+/** A successful response could not be interpreted, so a write may have succeeded. */
+export class InvalidResponseError extends Error {
+  constructor() {
+    super("Provider returned an invalid success response");
+    this.name = "InvalidResponseError";
+  }
+}
+
+export function parseResponseJson<T>(body: string): T {
+  try {
+    return JSON.parse(body) as T;
+  } catch {
+    throw new InvalidResponseError();
+  }
+}
+
 export async function requestJson<T>(platform: PlatformId, doFetch: FetchLike, url: string, init: RequestInit = {}): Promise<T> {
   const response = await doFetch(url, init);
   const body = await response.text();
   if (!response.ok) throw new PlatformApiError(platform, response.status, body);
-  return (body ? JSON.parse(body) : {}) as T;
+  return body ? parseResponseJson<T>(body) : {} as T;
 }

@@ -86,7 +86,7 @@ Scheduler worker (apps/api/src/worker.ts) ─► the same adapters and database,
 
 ## Quick start
 
-Requirements: Node.js 22.13+, 24.x or 26+ (CI uses 22), [pnpm](https://pnpm.io) 9, and Docker.
+Requirements: Node.js 22.18 or later in 22.x, 24.x or 26+ (CI uses 22), [pnpm](https://pnpm.io) 9, and Docker.
 
 1. Copy `.env.example` to `.env`, retain `MOCK_MODE=true`, and set
    `ENCRYPTION_KEY` to 64 hex characters (`openssl rand -hex 32`). Leave
@@ -564,7 +564,7 @@ remaining work; a deployment must still follow [`SECURITY.md`](SECURITY.md).
 | --- | --- |
 | Dependencies | Direct dependencies are pinned and the lockfile is checked in. Prisma 8 and TypeScript 7 upgrades still require migration and compatibility testing. |
 | Vulnerabilities | CI audits all dependencies at high severity and above. Audit results change over time; review Dependabot alerts as well. |
-| Updates and CI | Dependabot watches npm, Actions and Docker; CI runs lint, typecheck, tests, builds and Playwright on pushes and PRs. Action and container tags are not digest-pinned. |
+| Updates and CI | Dependabot watches npm, Actions, Docker and Docker Compose; CI runs lint, typecheck, tests, builds and Playwright on pushes and PRs. Action and container tags are not digest-pinned. |
 | Tests | Core, API and database tests and Playwright cover main flows. Coverage thresholds are not configured. Four documentation screenshot cases are deliberately skipped unless `DOCS_SCREENSHOTS=1`. |
 | Secrets | Runtime secrets are supplied through environment variables; a full Git history scan and repository secret-scanning settings must be verified by an administrator. Rotate any exposed credentials. |
 | Security | Authentication, validation and security headers are implemented; review repository code-scanning and secret-scanning settings and alerts before deployment. An independent security assessment remains outstanding. |

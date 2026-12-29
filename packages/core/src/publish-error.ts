@@ -1,4 +1,4 @@
-import { redactSecrets } from "./http.js";
+import { InvalidResponseError, redactSecrets } from "./http.js";
 
 /** A failure before a platform post could have been sent. */
 export class PrePublishError extends Error {
@@ -12,7 +12,7 @@ export class PrePublishError extends Error {
 export function isUnknownPublishOutcome(error: unknown): boolean {
   if (error instanceof PrePublishError) return false;
   if (!(error instanceof Error)) return false;
-  return error.name === "TimeoutError" || error.name === "AbortError" || error.name === "TypeError";
+  return error instanceof InvalidResponseError || error.name === "TimeoutError" || error.name === "AbortError" || error.name === "TypeError";
 }
 
 /** Mark known setup failures before a provider send has begun. */

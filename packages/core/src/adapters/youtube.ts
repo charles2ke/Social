@@ -1,4 +1,4 @@
-import { PlatformApiError } from "../http.js";
+import { parseResponseJson, PlatformApiError } from "../http.js";
 import { beforePublish } from "../publish-error.js";
 import type { PlatformSpec } from "./base.js";
 
@@ -78,7 +78,7 @@ export const youtubeSpec: PlatformSpec = {
     });
     const body = await upload.text();
     if (!upload.ok) throw new PlatformApiError("youtube", upload.status, body);
-    const video = JSON.parse(body) as { id?: string };
+    const video = parseResponseJson<{ id?: string }>(body);
     if (!video.id) throw new Error("YouTube did not return a video id");
     return { platformPostId: video.id, url: `https://www.youtube.com/watch?v=${video.id}`, publishedAt: new Date() };
   },

@@ -577,3 +577,100 @@ test("does not publish an abandoned new post after draft creation", async ({ pag
   await page.waitForTimeout(100);
   expect(publishRequests).toBe(0);
 });
+
+for (const source of ["new", "saved"] as const) {
+  test(`keeps the submitted payload unchanged while publishing a ${source} post`, async ({ page }) => {
+    const id = `in-flight-${source}`;
+    const text = "Submitted text";
+    const custom = "Submitted LinkedIn text";
+    const media = { url: "https://cdn.example.com/photo.png", kind: "image", altText: "Photo" };
+    const content = { text, media: [media], platforms: ["linkedin", "instagram"], platformOverrides: { linkedin: { text: custom } } };
+    const draft = { id, ...content, status: "draft", createdAt: new Date().toISOString() };
+    const settled = {
+      ...draft, status: "failed",
+      attempts: [{ platform: "linkedin", status: "success" }, { platform: "instagram", status: "failed" }],
+    };
+    let releaseDraft!: () => void;
+    let draftStarted!: () => void;
+    const draftPending = new Promise<void>((resolve) => { releaseDraft = resolve; });
+    const draftRequest = new Promise<void>((resolve) => { draftStarted = resolve; });
+    let releasePublish!: () => void;
+    let publishStarted!: () => void;
+    const publishPending = new Promise<void>((resolve) => { releasePublish = resolve; });
+    const publishRequest = new Promise<void>((resolve) => { publishStarted = resolve; });
+    const publishBodies: (string | null)[] = [];
+
+    await page.route(`${apiOrigin}/posts/${id}`, (route) => route.fulfill({ json: draft }));
+    await page.route(`${apiOrigin}/drafts`, async (route) => {
+      expect(route.request().postDataJSON()).toEqual(content);
+      draftStarted();
+      await draftPending;
+      await route.fulfill({ json: draft });
+    });
+    await page.route(`${apiOrigin}/posts/${id}/publish`, async (route) => {
+      publishBodies.push(route.request().postData());
+      if (publishBodies.length === 1) {
+        publishStarted();
+        await publishPending;
+      }
+      await route.fulfill({ json: {
+        post: settled,
+        results: [{ platform: "linkedin", status: "published" }, { platform: "instagram", status: "failed" }],
+      } });
+    });
+
+    await page.goto(source === "saved" ? `/?post=${id}` : "/");
+    if (source === "saved") {
+      await expect(page.getByLabel("Post text")).toHaveValue(text);
+    } else {
+      await page.getByLabel("Post text").fill(text);
+      await choosePlatforms(page, ["LinkedIn", "Instagram"]);
+      await page.getByRole("button", { name: "Customize LinkedIn" }).click();
+      await page.getByLabel("LinkedIn text").fill(custom);
+      await page.getByLabel("Media URL").fill(media.url);
+      await page.getByLabel("Alt text").fill(media.altText);
+      await page.getByRole("button", { name: "Add media" }).click();
+    }
+
+    const expectContentLocked = async () => {
+      await expect(page.getByLabel("Post text")).toHaveAttribute("readonly");
+      await expect(page.getByLabel("LinkedIn text")).toHaveAttribute("readonly");
+      await expect(page.getByRole("button", { name: "Use the main text" })).toBeDisabled();
+      await expect(page.getByRole("button", { name: "Customize Instagram" })).toBeDisabled();
+      await expect(page.getByLabel("Media URL")).toBeDisabled();
+      await expect(page.getByLabel("Alt text")).toBeDisabled();
+      await expect(page.getByRole("button", { name: "Add media" })).toBeDisabled();
+      await expect(page.getByRole("button", { name: "Remove attachment" })).toBeDisabled();
+      await expect(page.getByRole("button", { name: "Select all" })).toBeDisabled();
+      await expect(page.getByRole("button", { name: "Clear", exact: true })).toBeDisabled();
+      await expect(page.getByRole("checkbox", { name: "LinkedIn" })).toBeDisabled();
+      await expect(page.getByLabel("Schedule for later")).toBeDisabled();
+    };
+
+    await page.getByRole("button", { name: "Publish now" }).click();
+    if (source === "new") {
+      await draftRequest;
+      await expectContentLocked();
+      releaseDraft();
+    }
+    await publishRequest;
+    await expectContentLocked();
+    expect(JSON.parse(publishBodies[0]!)).toEqual(content);
+    releasePublish();
+    await expect(page.getByRole("status")).toContainText("Some platforms failed");
+    await expect(page.getByLabel("Post text")).toHaveValue(text);
+    await expect(page.getByLabel("LinkedIn text")).toHaveValue(custom);
+    await expect(page.getByRole("checkbox", { name: "LinkedIn" })).toBeChecked();
+    await expect(page.getByRole("checkbox", { name: "Instagram" })).toBeChecked();
+    await expect(page.getByRole("button", { name: "Remove attachment" })).toBeDisabled();
+
+    await page.getByRole("button", { name: "Publish now" }).click();
+    await expect.poll(() => publishBodies.length).toBe(2);
+    expect(publishBodies[1]).toBeNull();
+    await expect(page.getByRole("status")).toContainText("Some platforms failed");
+    await page.getByRole("button", { name: "Copy to new post" }).click();
+    await expect(page.getByLabel("Post text")).not.toHaveAttribute("readonly");
+    await expect(page.getByLabel("Post text")).toHaveValue(text);
+    await expect(page.getByLabel("LinkedIn text")).toHaveValue(custom);
+  });
+}

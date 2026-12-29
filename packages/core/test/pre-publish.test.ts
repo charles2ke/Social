@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createAdapters, PrePublishError } from "../src/index.js";
+import { createAdapters, isUnknownPublishOutcome, PrePublishError } from "../src/index.js";
 
 const env = { MOCK_MODE: "false" };
 const token = { accessToken: "token", externalId: "account" };
@@ -19,6 +19,54 @@ describe("send transport classification", () => {
       .mockResolvedValueOnce(containerResponse())
       .mockRejectedValueOnce(new TypeError("connection reset"));
     await expect(createAdapters({ env, fetch: sendFetch }).instagram.publish(token, image)).rejects.toMatchObject({ name: "TypeError" });
+  });
+
+  it.each(["ENOTFOUND", "ECONNREFUSED", "ECONNRESET"])("keeps %s ambiguous even after a response starts", async (code) => {
+    const error = new TypeError("fetch failed", { cause: Object.assign(new Error(code), { code }) });
+    const fetch = vi.fn().mockResolvedValue({ ok: true, text: async () => { throw error; } });
+    const result = createAdapters({ env, fetch }).linkedin.publish(token, { text: "Hello" });
+    await expect(result).rejects.toBe(error);
+    expect(isUnknownPublishOutcome(error)).toBe(true);
+  });
+});
+
+describe("malformed success responses", () => {
+  it("leaves a malformed LinkedIn JSON response unknown", async () => {
+    const body = "{broken";
+    const fetch = vi.fn().mockResolvedValue(new Response(body));
+    const error = await createAdapters({ env, fetch }).linkedin.publish(token, { text: "Hello" }).catch((reason: unknown) => reason);
+    expect(isUnknownPublishOutcome(error)).toBe(true);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("marks malformed Instagram container JSON as pre-publish", async () => {
+    const body = "{broken";
+    const fetch = vi.fn().mockResolvedValue(new Response(body));
+    const error = await createAdapters({ env, fetch }).instagram.publish(token, image).catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(PrePublishError);
+    expect(isUnknownPublishOutcome(error)).toBe(false);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("leaves Instagram final response parsing failure unknown", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(containerResponse()).mockResolvedValueOnce(new Response("{broken"));
+    const error = await createAdapters({ env, fetch }).instagram.publish(token, image).catch((reason: unknown) => reason);
+    expect(isUnknownPublishOutcome(error)).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["{broken", ""])("leaves malformed YouTube upload response %j unknown", async (body) => {
+    const fetch = vi.fn().mockResolvedValueOnce(sessionResponse()).mockResolvedValueOnce(new Response(body));
+    const download = vi.fn().mockResolvedValue(downloaded);
+    const error = await createAdapters({ env, fetch, download }).youtube.publish(token, video).catch((reason: unknown) => reason);
+    expect(isUnknownPublishOutcome(error)).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not mistake a malformed error response for a successful send", async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response("{broken", { status: 400 }));
+    const error = await createAdapters({ env, fetch }).linkedin.publish(token, { text: "Hello" }).catch((reason: unknown) => reason);
+    expect(isUnknownPublishOutcome(error)).toBe(false);
   });
 });
 

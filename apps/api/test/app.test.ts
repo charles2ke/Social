@@ -28,6 +28,76 @@ async function setup(options: { env?: Record<string, string>; posts?: PostReposi
   });
 }
 
+describe("post edit and publish conflicts", () => {
+  it.each(["publishing", "published"] as const)("reports the actual %s status when editing is no longer allowed", async (status) => {
+    const repository = createMemoryPostRepository();
+    const post = await repository.create({ text: "hello", platforms: ["linkedin"] });
+    let release = () => {};
+    let inFlight: Promise<unknown> | undefined;
+    if (status === "publishing") {
+      const hold = new Promise<void>((resolve) => { release = resolve; });
+      inFlight = repository.publishNow(post.id, {
+        publish: async () => {
+          await hold;
+          return { platformPostId: "confirmed", publishedAt: new Date() };
+        },
+      });
+    } else {
+      await repository.publishNow(post.id, {
+        publish: async () => ({ platformPostId: "confirmed", publishedAt: new Date() }),
+      });
+    }
+
+    const app = await setup({ posts: repository });
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: `/drafts/${post.id}`,
+        headers: auth,
+        payload: { text: "changed" },
+      });
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({ error: `Post is already ${status}`, post: { status } });
+    } finally {
+      release();
+      await inFlight;
+      await app.close();
+    }
+  });
+
+  it.each(["draft", "scheduled", "failed"] as const)("reports a payload lock for a %s post that cannot be published with changes", async (status) => {
+    const repository = createMemoryPostRepository();
+    const post = await repository.create({ text: "hello", platforms: ["linkedin"] });
+    const lockedPost = {
+      ...post,
+      status,
+      attempts: [{ platform: "linkedin" as const, status: "success" }],
+    };
+    const posts: PostRepository = {
+      ...repository,
+      async publishNow() {
+        return { claimed: false, post: lockedPost };
+      },
+    };
+    const app = await setup({ posts });
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: `/posts/${post.id}/publish`,
+        headers: auth,
+        payload: { text: "changed" },
+      });
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({
+        error: "Post content cannot be edited while publish attempts are pending or confirmed",
+        post: { status },
+      });
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe("concurrent post validation", () => {
   it("reports a schedule content conflict even when the post remains scheduled", async () => {
     const repository = createMemoryPostRepository();

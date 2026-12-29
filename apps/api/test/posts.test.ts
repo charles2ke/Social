@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { PrePublishError, type PlatformId } from "@social/core";
+import { createAdapters, PrePublishError, type PlatformId } from "@social/core";
 import { createMemoryPostRepository } from "../src/posts.js";
 import { isUnknownPublishError } from "../src/publish-outcome.js";
 
@@ -21,6 +21,19 @@ describe("publish outcome classification", () => {
 });
 
 describe("post repository", () => {
+  it("does not resend after a malformed provider success response", async () => {
+    const posts = createMemoryPostRepository();
+    const draft = await posts.create({ text: "hello", platforms: ["linkedin"] });
+    const fetch = vi.fn().mockResolvedValue(new Response("{broken"));
+    const adapter = createAdapters({ env: { MOCK_MODE: "false" }, fetch }).linkedin;
+    const publish = vi.fn(() => adapter.publish({ accessToken: "token", externalId: "account" }, { text: "hello" }));
+    const first = await posts.publishNow(draft.id, { publish });
+    expect(first?.claimed && first.results).toMatchObject([{ platform: "linkedin", status: "unknown" }]);
+    await posts.publishNow(draft.id, { publish });
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledOnce();
+  });
+
   it.each(["success", "pending"] as const)("permits unchanged payloads but rejects mutations with a %s outcome", async (outcome) => {
     const posts = createMemoryPostRepository();
     const input = {
