@@ -1,3 +1,4 @@
+import { PassThrough } from "node:stream";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance, InjectOptions } from "fastify";
 import { createPrismaClient } from "@social/db";
@@ -67,6 +68,35 @@ describe.each(["memory", "postgres"] as const)("team workflow on %s storage", (s
     expect((await call(adminToken, "/publish", { text: "Hi", platforms: ["linkedin"] })).status).toBe(200);
   });
 
+  it("does not let a request held open by a removed member skip approval", async () => {
+    const editor = await join("Edie", "editor");
+    const body = new PassThrough();
+    const pending = app.inject({ method: "POST", url: "/publish", headers: { authorization: ["Bearer", editor.session].join(" "), "content-type": "application/json" }, payload: body });
+    // The request is authenticated from its headers while the body is still on its way.
+    body.write('{"text":"Unapproved",');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect((await call(adminToken, `/members/${editor.id}/remove`, {})).status).toBe(200);
+    body.end('"platforms":["linkedin"]}');
+    expect((await pending).statusCode).toBe(401);
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it("never treats a member session as the admin's while it expires", async () => {
+    const editor = await join("Edie", "editor");
+    const [, , , expiry] = editor.session.split(".");
+    // The clock passes the expiry between any two reads of it.
+    const clock = vi.spyOn(Date, "now");
+    try {
+      for (let reads = 0; reads < 6; reads++) {
+        let left = reads;
+        clock.mockImplementation(() => (left-- > 0 ? Number(expiry) - 1 : Number(expiry)));
+        expect((await call(editor.session, "/members")).status, `expired after ${reads} read(s)`).not.toBe(200);
+      }
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("takes a post from draft through review to the queue, recording who did what", async () => {
     const editor = await join("Edie", "editor");
     const reviewer = await join("Rae", "reviewer");
@@ -132,6 +162,19 @@ describe.each(["memory", "postgres"] as const)("team workflow on %s storage", (s
     const edited = await call(editor.session, `/drafts/${id}`, { text: "Changed later" });
     expect(edited).toMatchObject({ status: 200, body: { status: "draft" } });
     expect(edited.body).not.toHaveProperty("approval");
+  });
+
+  it("plans a draft without queueing it or losing its approval", async () => {
+    const editor = await join("Edie", "editor");
+    const { id } = (await call(editor.session, "/drafts", { text: "Planned", platforms: ["linkedin"] })).body;
+    await approve(adminToken, (await call(editor.session, `/posts/${id}/submit`, {})).body);
+    const when = tomorrow();
+    expect((await call(editor.session, `/drafts/${id}`, { scheduledFor: when })).body).toMatchObject({ status: "draft", scheduledFor: when, approval: { status: "approved" } });
+    expect((await call(editor.session, `/posts/${id}/events`)).body.at(-1)).toMatchObject({ action: "edited", detail: `Planned for ${when}` });
+    expect((await call(editor.session, `/drafts/${id}`, { scheduledFor: "soon" })).status).toBe(400);
+    expect((await call(editor.session, `/drafts/${id}`, { scheduledFor: null })).body).not.toHaveProperty("scheduledFor");
+    await call(editor.session, "/schedule", { id, platforms: ["linkedin"], scheduledFor: when });
+    expect((await call(editor.session, `/drafts/${id}`, { scheduledFor: null })).status).toBe(400);
   });
 
   it("publishes approved content", async () => {

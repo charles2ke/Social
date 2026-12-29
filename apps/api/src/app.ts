@@ -25,7 +25,7 @@ import type { ApiConfig } from "./config.js";
 import { createMemoryMemberRepository, memberRoles, type MemberRepository, type MemberRole } from "./members.js";
 import { createOAuthStates } from "./oauth-state.js";
 import { hasOverrides, parsePlatformOverrides } from "./overrides.js";
-import { ApprovalRequiredError, isEditable, PostValidationError, type ActionContext, type PostInput, type PostPublisher, type PostRepository, type PostStatus } from "./posts.js";
+import { ApprovalRequiredError, isEditable, PostValidationError, type ActionContext, type PostChanges, type PostPublisher, type PostRepository, type PostStatus } from "./posts.js";
 import type { Publisher } from "./publisher.js";
 
 declare module "fastify" {
@@ -100,7 +100,7 @@ function resolveMedia(body: Body): MediaAttachment[] | Error {
  * request. Fields left out keep their stored values, so a text-only change
  * keeps the stored attachments and overrides.
  */
-function resolveChanges(body: Body, options: { allowNoPlatforms: boolean }): Partial<PostInput> | Error {
+function resolveChanges(body: Body, options: { allowNoPlatforms: boolean }): Omit<PostChanges, "scheduledFor"> | Error {
   const hasMedia = body.media !== undefined || body.mediaUrls !== undefined;
   const media = hasMedia ? resolveMedia(body) : undefined;
   if (media instanceof Error) return media;
@@ -178,15 +178,16 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     const credential = presentedCredential(request.headers.authorization);
     if (!credential || credential.length > 1024) return undefined;
     if (secretsMatch(credential, adminToken)) return admin;
-    if (!sessions.verify(credential)) return members.findByToken(credential);
-    const memberId = sessions.memberId(credential);
-    return memberId ? members.get(memberId) : admin;
+    const holder = sessions.holder(credential);
+    if (!holder) return members.findByToken(credential);
+    return holder.role === "member" ? members.get(holder.memberId) : admin;
   };
-  /** A team always works with approvals; a lone admin only when REQUIRE_APPROVAL is set. */
-  const approvalRequired = async () => config.requireApproval || (await members.list()).length > 0;
+  /** A team always works with approvals, its last member included; a lone admin only when REQUIRE_APPROVAL is set. */
+  const approvalRequired = async (request: FastifyRequest) =>
+    config.requireApproval || (request.principal ?? admin).role !== "admin" || (await members.list()).length > 0;
   const contextOf = async (request: FastifyRequest): Promise<ActionContext> => ({
     actor: (request.principal ?? admin).name,
-    requireApproval: await approvalRequired(),
+    requireApproval: await approvalRequired(request),
   });
 
   /**
@@ -235,6 +236,12 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (principal.role === "admin") return;
     const roles = route?.roles ?? (request.method === "GET" || request.method === "HEAD" ? memberRoles : (["editor"] as const));
     if (!(roles as readonly MemberRole[]).includes(principal.role)) return reply.code(403).send({ error: `Your role (${principal.role}) does not allow this` });
+  });
+
+  /** A body can arrive long after its headers were authenticated, so a member removed in the meantime is refused here. */
+  app.addHook("preHandler", async (request: FastifyRequest, reply: FastifyReply) => {
+    if (!request.principal || request.principal.role === "admin") return;
+    if (!(await authenticate(request))) return reply.code(401).send({ error: "Unauthorized" });
   });
 
   // Every route replies with JSON (or a CSV download) only: nosniff and the CSP keep a browser from rendering echoed draft text as HTML.
@@ -289,7 +296,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   app.get("/me", async (request) => ({
     name: request.principal?.name ?? admin.name,
     role: request.principal?.role ?? admin.role,
-    approvalRequired: await approvalRequired(),
+    approvalRequired: await approvalRequired(request),
   }));
   /** Exchanges the admin token (or a team member's access token) for a short-lived session token; tightly rate limited against guessing. */
   app.post(
@@ -349,11 +356,21 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (changes instanceof Error) return reply.code(400).send({ error: changes.message });
     return reply.code(201).send(await posts.create({ ...changes, text: body.text, media: changes.media ?? [] }, await contextOf(request)));
   });
-  /** Updates a draft, scheduled or failed post in place; it keeps its status (409 once the post is publishing or done). */
+  /**
+   * Updates a draft, scheduled or failed post in place; it keeps its status
+   * (409 once the post is publishing or done). `scheduledFor` moves a scheduled
+   * post, but on a draft it is only the planned time (null clears it): the draft is not queued.
+   */
   app.post<{ Params: { id: string } }>("/drafts/:id", async (request, reply) => {
     if (!isPostId(request.params.id)) return reply.code(400).send({ error: "Invalid draft id" });
-    const changes = resolveChanges(asBody(request.body), { allowNoPlatforms: true });
+    const body = asBody(request.body);
+    const changes: PostChanges | Error = resolveChanges(body, { allowNoPlatforms: true });
     if (changes instanceof Error) return reply.code(400).send({ error: changes.message });
+    if (body.scheduledFor === null) changes.scheduledFor = null;
+    else if (body.scheduledFor !== undefined) {
+      changes.scheduledFor = new Date(typeof body.scheduledFor === "string" ? body.scheduledFor : "");
+      if (Number.isNaN(changes.scheduledFor.getTime())) return reply.code(400).send({ error: "scheduledFor must be an ISO 8601 date-time" });
+    }
     const draft = await posts.update(request.params.id, changes, await contextOf(request));
     if (!draft) return reply.code(404).send({ error: "Draft not found" });
     if (!isEditable(draft.status)) return reply.code(409).send({ error: `Post is already ${draft.status}`, post: draft });
@@ -544,7 +561,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     const textError = textLimitError(platforms, body.text, changes.platformOverrides);
     if (textError) return reply.code(400).send({ error: textError });
     // Nothing is stored here, so there is no content anyone could have approved.
-    if (await approvalRequired()) throw new ApprovalRequiredError();
+    if (await approvalRequired(request)) throw new ApprovalRequiredError();
     const draft: PostDraft = {
       text: body.text,
       media: changes.media ?? [],

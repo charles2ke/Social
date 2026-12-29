@@ -57,8 +57,10 @@ export const facebookSpec: PlatformSpec = {
   },
   async getAnalytics(ctx, ref) {
     const id = encodeURIComponent(ref.platformPostId);
+    // Feed posts are `<page>_<post>`. A bare id is a video (or photo), which post insights do not cover.
+    const isFeedPost = ref.platformPostId.includes("_");
     const [insights, summary] = await Promise.all([
-      ctx.request<GraphInsights>(`${GRAPH_API}/${id}/insights?metric=post_impressions,post_engaged_users`),
+      isFeedPost ? ctx.request<GraphInsights>(`${GRAPH_API}/${id}/insights?metric=post_impressions,post_engaged_users`) : {},
       ctx.request<{ likes?: { summary?: { total_count?: number } }; comments?: { summary?: { total_count?: number } } }>(
         `${GRAPH_API}/${id}?fields=likes.summary(true),comments.summary(true)`,
       ),

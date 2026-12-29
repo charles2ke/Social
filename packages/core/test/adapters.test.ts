@@ -298,6 +298,14 @@ describe("analytics", () => {
     });
   });
 
+  it("asks for a Facebook video's likes and comments only, since post insights cover feed posts", async () => {
+    const { calls, doFetch } = stubFetch([{ body: { likes: { summary: { total_count: 5 } }, comments: { summary: { total_count: 2 } } } }]);
+    const analytics = await createAdapters({ env, fetch: doFetch }).facebook.getAnalytics(token, { platformPostId: "987" });
+    expect(analytics).toMatchObject({ likes: 5, comments: 2 });
+    expect(analytics.impressions).toBeUndefined();
+    expect(calls).toHaveLength(1);
+  });
+
   it("refuses analytics for platforms that do not expose them", async () => {
     const { doFetch } = stubFetch([]);
     await expect(createAdapters({ env, fetch: doFetch }).strava.getAnalytics(token, { platformPostId: "1" })).rejects.toBeInstanceOf(UnsupportedOperation);

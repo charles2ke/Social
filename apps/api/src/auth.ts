@@ -24,8 +24,8 @@ export type Sessions = {
   issue(now?: number, memberId?: string): Session;
   /** The session's expiry when `token` is a valid, unexpired and unrevoked session token. */
   verify(token: string, now?: number): Date | undefined;
-  /** The member a valid session belongs to; undefined for admin sessions, so check `verify` first. */
-  memberId(token: string, now?: number): string | undefined;
+  /** Who a valid session belongs to, decided in one read so that it cannot expire halfway. */
+  holder(token: string, now?: number): { role: "admin" } | { role: "member"; memberId: string } | undefined;
   revoke(token: string, now?: number): void;
 };
 
@@ -70,8 +70,10 @@ export function createSessions(adminToken: string, ttlMs: number): Sessions {
       const session = parse(token, now);
       return session ? new Date(session.expiresAt) : undefined;
     },
-    memberId(token, now = Date.now()) {
-      return parse(token, now)?.memberId;
+    holder(token, now = Date.now()) {
+      const session = parse(token, now);
+      if (!session) return undefined;
+      return session.memberId ? { role: "member", memberId: session.memberId } : { role: "admin" };
     },
     revoke(token, now = Date.now()) {
       const session = parse(token, now);

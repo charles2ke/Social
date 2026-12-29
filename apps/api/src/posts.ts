@@ -50,6 +50,9 @@ export type PostInput = {
   scheduledFor?: Date;
 };
 
+/** `scheduledFor: null` clears a draft's planned time. */
+export type PostChanges = Partial<Omit<PostInput, "scheduledFor">> & { scheduledFor?: Date | null };
+
 /** How a repository reaches the platforms when a stored post is published immediately. */
 export type PostPublisher = {
   publish: PublishFn;
@@ -87,13 +90,13 @@ export interface PostRepository {
    * `isEditable`). When approval is required, changing a scheduled post's
    * content takes it out of the queue: it becomes a draft to be approved again.
    */
-  update(id: string, changes: Partial<PostInput>, context?: ActionContext): Promise<StoredPost | undefined>;
+  update(id: string, changes: PostChanges, context?: ActionContext): Promise<StoredPost | undefined>;
   /**
    * Moves a draft (or an already scheduled post) into the worker's queue,
    * applying `changes` in the same transition. Returns the post unchanged when
    * its status does not allow scheduling, so the caller can report a conflict.
    */
-  schedule(id: string, scheduledFor: Date, changes?: Partial<PostInput>, context?: ActionContext): Promise<StoredPost | undefined>;
+  schedule(id: string, scheduledFor: Date, changes?: PostChanges, context?: ActionContext): Promise<StoredPost | undefined>;
   /** Returns the post unchanged when it is already claimed or terminal. */
   cancel(id: string, context?: ActionContext): Promise<StoredPost | undefined>;
   /**
@@ -103,7 +106,7 @@ export interface PostRepository {
    * `published`, or `failed` with `lastError` — it is not retried
    * automatically, the caller decides whether to retry or reschedule.
    */
-  publishNow(id: string, publisher: PostPublisher, changes?: Partial<PostInput>, context?: ActionContext): Promise<PublishNowResult | undefined>;
+  publishNow(id: string, publisher: PostPublisher, changes?: PostChanges, context?: ActionContext): Promise<PublishNowResult | undefined>;
   /** Submits a draft or failed post's current content for approval. */
   submit(id: string, context?: ActionContext): Promise<ReviewResult | undefined>;
   /**
@@ -149,7 +152,7 @@ function contentKey(post: Pick<StoredPost, "text" | "media" | "platforms" | "pla
  * cleared. Approval belongs to the exact content that was reviewed, so it is
  * dropped as soon as that content differs.
  */
-function withChanges(post: StoredPost, changes: Partial<PostInput> = {}): StoredPost {
+function withChanges(post: StoredPost, changes: PostChanges = {}): StoredPost {
   const { platformOverrides, approval, ...rest } = {
     ...post,
     ...(changes.text !== undefined ? { text: changes.text } : {}),
@@ -182,6 +185,21 @@ const canReview = (post: StoredPost, submittedAt: Date) =>
 /** An approved post whose content changed while it was queued must leave the queue. */
 const mustUnschedule = (before: StoredPost, after: StoredPost, context: ActionContext | undefined) =>
   Boolean(context?.requireApproval) && before.status === "scheduled" && contentKey(before) !== contentKey(after);
+
+/** What the audit trail says about an edit beyond that it happened. */
+const editDetail = (unscheduled: boolean, scheduledFor: Date | null | undefined) =>
+  [
+    unscheduled ? "Removed from the queue: the content changed" : "",
+    scheduledFor ? `Planned for ${scheduledFor.toISOString()}` : scheduledFor === null ? "Planned time removed" : "",
+  ].filter(Boolean).join(". ") || undefined;
+
+/** Keeps an unchanged planned time out of the change, so saving a draft does not record it again. */
+const plannedTime = (post: StoredPost, scheduledFor: Date | null | undefined) =>
+  scheduledFor === undefined || (scheduledFor?.toISOString() ?? null) === (post.scheduledFor ?? null) ? undefined : scheduledFor;
+
+function assertTimed(post: Pick<StoredPost, "status">, unschedule: boolean, scheduledFor: Date | null | undefined): void {
+  if (post.status === "scheduled" && !unschedule && scheduledFor === null) throw new PostValidationError("A scheduled post needs a time — cancel it instead");
+}
 
 function validatePublishable(post: Pick<StoredPost, "platforms" | "text" | "platformOverrides">): void {
   if (!post.platforms.length) throw new PostValidationError("At least one platform is required");
@@ -249,13 +267,13 @@ export function createMemoryPostRepository(): PostRepository {
       const post = posts.get(id);
       if (!post) return undefined;
       if (!editable.has(post.status)) return post;
-      const updated = {
-        ...withChanges(post, changes),
-        ...(changes.scheduledFor !== undefined ? { scheduledFor: changes.scheduledFor.toISOString() } : {}),
-      };
+      const scheduledFor = plannedTime(post, changes.scheduledFor);
+      const updated = { ...withChanges(post, changes), ...(scheduledFor !== undefined ? { scheduledFor: scheduledFor?.toISOString() } : {}) };
       if (updated.status === "scheduled") validatePublishable(updated);
-      if (mustUnschedule(post, updated, context)) updated.status = "draft";
-      record(id, context, "edited", updated.status === post.status ? undefined : "Removed from the queue: the content changed");
+      const unschedule = mustUnschedule(post, updated, context);
+      assertTimed(post, unschedule, scheduledFor);
+      if (unschedule) updated.status = "draft";
+      record(id, context, "edited", editDetail(unschedule, scheduledFor));
       return put(updated);
     },
     async schedule(id, scheduledFor, changes, context) {
@@ -394,7 +412,7 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
       const row = await tx.post.findUnique({ where: { id }, include: { attempts: true } });
       return work(tx, row);
     }, { isolationLevel: "ReadCommitted" });
-  const contentChanges = (changes?: Partial<PostInput>) => ({
+  const contentChanges = (changes?: PostChanges) => ({
     ...(changes?.text !== undefined ? { content: changes.text } : {}),
     ...(changes?.media !== undefined ? { mediaUrls: changes.media as unknown as object } : {}),
     ...(changes?.platforms !== undefined ? { platforms: changes.platforms.map(toPlatformEnum) } : {}),
@@ -470,14 +488,16 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
         const merged = withChanges(post, changes);
         if (post.status === "scheduled") validatePublishable(merged);
         const unschedule = mustUnschedule(post, merged, context);
+        const scheduledFor = plannedTime(post, changes.scheduledFor);
+        assertTimed(post, unschedule, scheduledFor);
         const updated = await tx.post.update({
           where: { id },
           data: {
             ...contentChanges(changes),
             ...approvalReset(post, merged),
-            ...(changes.scheduledFor !== undefined ? { scheduledFor: changes.scheduledFor } : {}),
+            ...(scheduledFor !== undefined ? { scheduledFor, nextAttemptAt: null } : {}),
             ...(unschedule ? { status: "DRAFT", nextAttemptAt: null } : {}),
-            events: { create: event(context, "edited", unschedule ? "Removed from the queue: the content changed" : undefined) },
+            events: { create: event(context, "edited", editDetail(unschedule, scheduledFor)) },
           },
           include: { attempts: true },
         });

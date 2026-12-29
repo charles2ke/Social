@@ -9,6 +9,7 @@ import {
   attemptFor,
   callApi,
   errorMessage,
+  formatDate,
   isEditable,
   remainingPlatforms,
   type PostStatus,
@@ -16,13 +17,16 @@ import {
   type StoredPost,
 } from "../posts";
 import { StatusBadge } from "../components/post-status";
+import { ApprovalBadge, ApprovalPanel, PostHistory } from "../components/approval";
+import { useViewer } from "../components/viewer";
 import { StorageNotice, useStorageMode } from "../components/storage-notice";
 
-type Filter = "all" | PostStatus;
+type Filter = "all" | "pending" | PostStatus;
 type Notice = { message: string; tone: "success" | "error" };
 
 const filters: { id: Filter; label: string }[] = [
   { id: "all", label: "All" },
+  { id: "pending", label: "Awaiting approval" },
   { id: "draft", label: "Drafts" },
   { id: "scheduled", label: "Scheduled" },
   { id: "publishing", label: "Publishing" },
@@ -34,7 +38,6 @@ const filters: { id: Filter; label: string }[] = [
 /** The worker publishes in the background, so the list polls to pick up its progress. */
 const refreshMs = 10_000;
 
-const formatDate = (iso: string) => new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 const labels = (platforms: string[]) => platforms.map((platform) => platformMeta(platform).label).join(", ");
 
 function timeline(post: StoredPost): string {
@@ -42,6 +45,7 @@ function timeline(post: StoredPost): string {
     const when = post.nextAttemptAt && new Date(post.nextAttemptAt) > new Date(post.scheduledFor) ? post.nextAttemptAt : post.scheduledFor;
     return `Publishes ${formatDate(when)}`;
   }
+  if (post.status === "draft" && post.scheduledFor) return `Planned for ${formatDate(post.scheduledFor)}`;
   if (post.status === "publishing") return "Publishing now…";
   return `Created ${formatDate(post.createdAt)}`;
 }
@@ -72,6 +76,8 @@ function PlatformChip({ post, platform }: { post: StoredPost; platform: string }
 
 export default function PostsPage() {
   const storage = useStorageMode();
+  const { viewer } = useViewer();
+  const canWrite = viewer.role !== "reviewer";
   const [posts, setPosts] = useState<StoredPost[] | undefined>(undefined);
   const [filter, setFilter] = useState<Filter>("all");
   const [loadError, setLoadError] = useState<string | undefined>(undefined);
@@ -101,14 +107,15 @@ export default function PostsPage() {
   }, [refresh]);
 
   const counts = useMemo(() => {
-    const totals: Record<Filter, number> = { all: 0, draft: 0, scheduled: 0, publishing: 0, published: 0, failed: 0, cancelled: 0 };
+    const totals: Record<Filter, number> = { all: 0, pending: 0, draft: 0, scheduled: 0, publishing: 0, published: 0, failed: 0, cancelled: 0 };
     for (const post of posts ?? []) {
       totals.all += 1;
       totals[post.status] += 1;
+      if (post.approval?.status === "pending") totals.pending += 1;
     }
     return totals;
   }, [posts]);
-  const visible = (posts ?? []).filter((post) => filter === "all" || post.status === filter);
+  const visible = (posts ?? []).filter((post) => filter === "all" || (filter === "pending" ? post.approval?.status === "pending" : post.status === filter));
 
   const replace = (updated: StoredPost) => setPosts((items) => items?.map((item) => (item.id === updated.id ? updated : item)));
 
@@ -140,6 +147,24 @@ export default function PostsPage() {
     });
   };
 
+  const submit = (post: StoredPost) =>
+    void run(post, async () => {
+      replace(await callApi<StoredPost>(`/posts/${encodeURIComponent(post.id)}/submit`, { method: "POST" }));
+      return { message: "Submitted for approval.", tone: "success" };
+    });
+
+  const review = (post: StoredPost, decision: "approve" | "reject", note: string) =>
+    void run(post, async () => {
+      replace(await callApi<StoredPost>(`/posts/${encodeURIComponent(post.id)}/review`, { body: { decision, submittedAt: post.approval?.at, note } }));
+      return { message: decision === "approve" ? "Post approved." : "Changes requested.", tone: "success" };
+    });
+
+  const schedule = (post: StoredPost, when: string) =>
+    void run(post, async () => {
+      replace(await callApi<StoredPost>("/schedule", { body: { id: post.id, platforms: post.platforms, scheduledFor: when } }));
+      return { message: `Queued for ${formatDate(when)}.`, tone: "success" };
+    });
+
   const cancel = (post: StoredPost) => {
     const draft = post.status === "draft";
     if (!window.confirm(draft ? "Discard this draft?" : "Cancel this post? It will not be published.")) return;
@@ -162,16 +187,18 @@ export default function PostsPage() {
           <button type="button" className="btn-ghost" onClick={() => void refresh()}>
             <RefreshIcon width={16} height={16} /> Refresh
           </button>
-          <Link href="/" className="btn-primary">
-            <PlusIcon width={16} height={16} /> New post
-          </Link>
+          {canWrite ? (
+            <Link href="/" className="btn-primary">
+              <PlusIcon width={16} height={16} /> New post
+            </Link>
+          ) : null}
         </div>
       </section>
 
       <StorageNotice mode={storage} />
 
       <div role="group" aria-label="Filter posts by status" className="flex flex-wrap gap-2">
-        {filters.map(({ id, label }) => (
+        {filters.filter(({ id }) => id !== "pending" || viewer.approvalRequired || counts.pending > 0).map(({ id, label }) => (
           <button
             key={id}
             type="button"
@@ -229,18 +256,27 @@ export default function PostsPage() {
           {visible.map((post) => {
             const busy = pending === post.id;
             const targets = remainingPlatforms(post);
+            const ready = !viewer.approvalRequired || post.approval?.status === "approved";
+            const reviewing = post.approval?.status === "pending";
+            const planned = ready && post.status === "draft" && post.scheduledFor && new Date(post.scheduledFor) > new Date() ? post.scheduledFor : undefined;
             return (
               <article key={post.id} className="card space-y-3 p-5" aria-busy={busy}>
                 <header className="flex flex-wrap items-center gap-2">
                   <StatusBadge status={post.status} />
+                  <ApprovalBadge approval={post.approval} />
                   <span className="text-xs text-ink-muted">{timeline(post)}</span>
                   <div className="ml-auto flex flex-wrap gap-2">
-                    {isEditable(post.status) ? (
+                    {!canWrite ? null : isEditable(post.status) ? (
                       <>
                         <Link href={`/?post=${encodeURIComponent(post.id)}`} className="btn-ghost px-3 py-1.5 text-xs">
                           <PencilIcon width={14} height={14} /> Edit
                         </Link>
-                        <button
+                        {planned ? (
+                          <button type="button" className="btn-ghost px-3 py-1.5 text-xs" disabled={busy || targets.length === 0} onClick={() => schedule(post, planned)}>
+                            <ClockIcon width={14} height={14} /> Schedule as planned
+                          </button>
+                        ) : null}
+                        {ready ? <button
                           type="button"
                           className="btn-primary px-3 py-1.5 text-xs"
                           disabled={busy || targets.length === 0}
@@ -248,7 +284,17 @@ export default function PostsPage() {
                           onClick={() => publish(post)}
                         >
                           <SendIcon width={14} height={14} /> {busy ? "Working…" : post.status === "failed" ? "Retry" : "Publish now"}
-                        </button>
+                        </button> : reviewing || post.status === "scheduled" ? null : (
+                          <button
+                            type="button"
+                            className="btn-primary px-3 py-1.5 text-xs"
+                            disabled={busy || post.platforms.length === 0}
+                            title={post.platforms.length === 0 ? "Pick platforms in the composer first" : undefined}
+                            onClick={() => submit(post)}
+                          >
+                            <SendIcon width={14} height={14} /> Submit for approval
+                          </button>
+                        )}
                         <button type="button" className="btn-ghost px-3 py-1.5 text-xs" disabled={busy} onClick={() => cancel(post)}>
                           <XIcon width={14} height={14} /> {post.status === "draft" ? "Discard" : "Cancel"}
                         </button>
@@ -260,15 +306,15 @@ export default function PostsPage() {
                     )}
                   </div>
                 </header>
-                <p className="line-clamp-4 whitespace-pre-wrap break-words text-sm leading-relaxed">
+                <p className={`whitespace-pre-wrap break-words text-sm leading-relaxed ${reviewing ? "" : "line-clamp-4"}`}>
                   {post.text || <span className="italic text-ink-muted">No text</span>}
                 </p>
-                {Object.keys(post.platformOverrides ?? {}).length > 0 ? (
+                {!reviewing && Object.keys(post.platformOverrides ?? {}).length > 0 ? (
                   <p className="flex items-center gap-1 text-xs text-ink-muted">
                     <PencilIcon width={12} height={12} /> Custom text for {labels(Object.keys(post.platformOverrides ?? {}))}
                   </p>
                 ) : null}
-                {post.media.length > 0 ? (
+                {!reviewing && post.media.length > 0 ? (
                   <p className="text-xs text-ink-muted">
                     {post.media.length} attachment{post.media.length === 1 ? "" : "s"}
                   </p>
@@ -288,6 +334,8 @@ export default function PostsPage() {
                     <span className="break-words">{post.lastError}</span>
                   </p>
                 ) : null}
+                <ApprovalPanel post={post} busy={busy} canReview={viewer.role !== "editor"} onReview={(decision, note) => review(post, decision, note)} />
+                <PostHistory post={post} />
               </article>
             );
           })}

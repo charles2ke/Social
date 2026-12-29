@@ -67,7 +67,8 @@ Before exposing an installation to a network:
    `social_worker` role through `WORKER_DATABASE_URL`, with its own password.
 5. Keep `SESSION_TTL_HOURS` short. Signing out is remembered only by the API
    process that handled it, so to revoke every session (after a leak, say)
-   rotate `ADMIN_TOKEN`.
+   rotate `ADMIN_TOKEN`. Give each person their own access on the Team page
+   instead of sharing it.
 6. Back up `ENCRYPTION_KEY` with the database: stored OAuth tokens cannot be
    decrypted without it, and changing it means reconnecting every account.
 7. Register only the exact OAuth callback URLs with each platform, and
@@ -85,10 +86,13 @@ Before exposing an installation to a network:
   dashboard, which exchanges it for a session token signed with a key derived
   from it. Sign-in attempts and the OAuth callback have their own, tighter
   rate limits.
+- Team members sign in with their own random access token, which is stored only
+  as a SHA-256 hash. Roles are enforced by the API, and removing a member
+  invalidates their token and sessions immediately.
 - The OAuth `state` is HMAC-signed, expires after ten minutes and is
   single-use, and the callback only redirects to allow-listed dashboard
   origins.
-- Media downloads (for YouTube uploads) refuse private and reserved
+- Media downloads (for YouTube and LinkedIn uploads) refuse private and reserved
   addresses, re-check every redirect, and are capped in size.
 - Every API response carries `Cache-Control: no-store`, `nosniff`, a
   `default-src 'none'` Content-Security-Policy and `X-Frame-Options: DENY`;
