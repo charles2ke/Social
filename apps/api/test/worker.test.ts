@@ -108,6 +108,30 @@ describe("runWorkerTick", () => {
     expect((await prisma.post.findUniqueOrThrow({ where: { id: post.id } })).lastError).toMatch(/outcome is unknown/i);
   });
 
+  it.each([
+    ["TimeoutError", () => new DOMException("provider request timed out", "TimeoutError")],
+    ["AbortError", () => new DOMException("response body aborted", "AbortError")],
+  ])("leaves a %s provider call unconfirmed and does not republish it", async (_name, makeError) => {
+    const post = await scheduledPost({ platforms: ["LINKEDIN"] });
+    const publish = vi.fn(async () => {
+      throw makeError();
+    });
+
+    expect(await runWorkerTick({ prisma, publish })).toMatchObject({ claimed: 1, published: 0, failed: 1 });
+
+    const row = await prisma.post.findUniqueOrThrow({ where: { id: post.id }, include: { attempts: true } });
+    expect(row.status).toBe("SCHEDULED");
+    expect(row.lastError).toMatch(/timed out|aborted/i);
+    expect(row.attempts).toHaveLength(1);
+    expect(row.attempts[0]).toMatchObject({ status: "PENDING", error: expect.stringMatching(/timed out|aborted/i), completedAt: null });
+    expect(publish).toHaveBeenCalledTimes(1);
+
+    await prisma.post.update({ where: { id: post.id }, data: { nextAttemptAt: null } });
+    const retry = await runWorkerTick({ prisma, publish });
+    expect(retry).toMatchObject({ claimed: 1, published: 0, failed: 1 });
+    expect(publish).toHaveBeenCalledTimes(1);
+  });
+
   it("fails a post that has no target platforms instead of marking it published", async () => {
     const post = await scheduledPost({ platforms: [] });
 

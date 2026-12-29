@@ -86,7 +86,7 @@ Scheduler worker (apps/api/src/worker.ts) ─► the same adapters and database,
 
 ## Quick start
 
-Requirements: Node.js 20.19+, 22.13+ or 24+ (CI uses 22), [pnpm](https://pnpm.io) 9, and Docker.
+Requirements: Node.js 22.13+, 24.x or 26+ (CI uses 22), [pnpm](https://pnpm.io) 9, and Docker.
 
 1. Copy `.env.example` to `.env`, retain `MOCK_MODE=true`, and set
    `ENCRYPTION_KEY` to 64 hex characters (`openssl rand -hex 32`). Leave
@@ -465,6 +465,8 @@ tokens never reach the database or the API response.
 Outbound provider requests using the default fetch implementation time out
 after two minutes, including response-body reads. A timed-out publish may
 still have succeeded at the provider; check its status before retrying.
+YouTube resumable video uploads use a separate configurable timeout
+(`YOUTUBE_UPLOAD_TIMEOUT_MS`, default 30 minutes) for the upload PUT.
 
 ## MCP
 

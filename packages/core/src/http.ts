@@ -1,12 +1,19 @@
 import type { PlatformId } from "./types.js";
 
+/** RequestInit plus an optional per-call timeout, kept out of the native fetch options. */
+export type FetchInit = RequestInit & { timeoutMs?: number };
+
 /** Injectable so adapters can be unit-tested without real network access. */
-export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+export type FetchLike = (input: string, init?: FetchInit) => Promise<Response>;
 
 export const defaultFetch: FetchLike = (input, init) => {
-  const timeout = AbortSignal.timeout(120_000);
-  const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
-  return fetch(input, { ...init, signal });
+  const { timeoutMs = 120_000, ...fetchInit } = init ?? {};
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+    throw new Error(`timeoutMs must be a whole number between 1 and 2147483647 milliseconds`);
+  }
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = fetchInit.signal ? AbortSignal.any([fetchInit.signal, timeout]) : timeout;
+  return fetch(input, { ...fetchInit, signal });
 };
 
 const SECRET_KEYS = [

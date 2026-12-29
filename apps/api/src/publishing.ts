@@ -115,13 +115,18 @@ export async function publishClaimedPost(options: {
         const message = redactSecrets(error instanceof Error ? error.message : "Publishing failed");
         errors.push(`${platform}: ${message}`);
         results.push({ platform, status: "failed", error: message });
+        const unconfirmed =
+          error instanceof Error &&
+          (error.name === "TimeoutError" || error.name === "AbortError");
         await recordAttempt(prisma, {
           postId: post.id,
           platform: target,
           accountId: accountId ?? null,
-          status: "FAILED",
+          // A timeout or abort may occur after the provider accepted the publish.
+          // Leave the outcome unknown rather than converting it into a safe retry.
+          status: unconfirmed ? "PENDING" : "FAILED",
           error: message,
-          completedAt: new Date(),
+          completedAt: unconfirmed ? null : new Date(),
         });
       }
     }

@@ -3,6 +3,8 @@ import type { PlatformSpec } from "./base.js";
 
 const API = "https://www.googleapis.com/youtube/v3";
 const UPLOAD = "https://www.googleapis.com/upload/youtube/v3/videos";
+const DEFAULT_UPLOAD_TIMEOUT_MS = 30 * 60_000;
+const MAX_ABORT_TIMEOUT_MS = 2_147_483_647;
 
 /** Default cap on a video downloaded for upload; `MEDIA_MAX_DOWNLOAD_BYTES` overrides it. */
 const DEFAULT_MAX_VIDEO_BYTES = 256 * 1024 * 1024;
@@ -40,6 +42,11 @@ export const youtubeSpec: PlatformSpec = {
   async publish(ctx, post) {
     const source = post.media[0]?.url;
     if (!source) throw new Error("YouTube requires a video URL to upload");
+    const rawUploadTimeout = ctx.env.YOUTUBE_UPLOAD_TIMEOUT_MS?.trim();
+    const uploadTimeoutMs = rawUploadTimeout ? Number(rawUploadTimeout) : DEFAULT_UPLOAD_TIMEOUT_MS;
+    if (!Number.isInteger(uploadTimeoutMs) || uploadTimeoutMs < 1 || uploadTimeoutMs > MAX_ABORT_TIMEOUT_MS) {
+      throw new Error(`YOUTUBE_UPLOAD_TIMEOUT_MS must be a whole number between 1 and ${MAX_ABORT_TIMEOUT_MS} milliseconds`);
+    }
     const maxBytes = Number.parseInt(ctx.env.MEDIA_MAX_DOWNLOAD_BYTES ?? "", 10);
     const file = await ctx.download(source, { maxBytes: maxBytes > 0 ? maxBytes : DEFAULT_MAX_VIDEO_BYTES });
     if (file.contentType && !uploadableType.test(file.contentType)) {
@@ -62,6 +69,7 @@ export const youtubeSpec: PlatformSpec = {
     const upload = await ctx.fetch(session, {
       method: "PUT",
       headers: { Authorization: authorization, "Content-Type": file.contentType ?? "video/*" },
+      timeoutMs: uploadTimeoutMs,
       body: file.bytes,
     });
     const body = await upload.text();
