@@ -103,18 +103,9 @@ export async function publishClaimedPost(options: {
       // PENDING row rather than looking like an attempt that never happened.
       leaseHeld = await recordAttempt(prisma, { postId: post.id, platform: target, accountId: accountId ?? null, status: "PENDING" }, { claimToken });
       if (!leaseHeld) break;
+      let result;
       try {
-        const result = await options.publish(platform, draft);
-        leaseHeld = await recordAttempt(prisma, {
-          postId: post.id,
-          platform: target,
-          accountId: accountId ?? null,
-          status: "SUCCESS",
-          externalPostId: result.platformPostId,
-          completedAt: new Date(),
-        }, { claimToken });
-        if (!leaseHeld) break;
-        results.push({ platform, status: "published", platformPostId: result.platformPostId, ...(result.url ? { url: result.url } : {}) });
+        result = await options.publish(platform, draft);
       } catch (error) {
         const message = redactSecrets(error instanceof Error ? error.message : "Publishing failed");
         errors.push(`${platform}: ${message}`);
@@ -131,7 +122,20 @@ export async function publishClaimedPost(options: {
           completedAt: unconfirmed ? null : new Date(),
         }, { claimToken });
         if (!leaseHeld) break;
+        continue;
       }
+      // Provider success and storage success are deliberately separated:
+      // a storage failure must propagate and must not overwrite PENDING as FAILED.
+      leaseHeld = await recordAttempt(prisma, {
+        postId: post.id,
+        platform: target,
+        accountId: accountId ?? null,
+        status: "SUCCESS",
+        externalPostId: result.platformPostId,
+        completedAt: new Date(),
+      }, { claimToken });
+      if (!leaseHeld) break;
+      results.push({ platform, status: "published", platformPostId: result.platformPostId, ...(result.url ? { url: result.url } : {}) });
     }
   });
 

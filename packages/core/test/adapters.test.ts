@@ -238,6 +238,23 @@ describe("publishing", () => {
     await expect(createAdapters({ env: twoRecipients, fetch: doFetch }).whatsapp.publish(token, { text: "Hi" }))
       .rejects.toMatchObject({ name: "AbortError" });
   });
+
+  it("preserves WhatsApp TypeError connection reset ambiguity", async () => {
+    const doFetch = async (_url: string, init?: RequestInit) => {
+      const recipient = JSON.parse(String(init?.body)).to;
+      if (recipient === "+15550001111") throw new TypeError("connection reset");
+      return {
+        ok: false,
+        status: 400,
+        headers: new Headers(),
+        text: async () => JSON.stringify({ error: { message: "Invalid number" } }),
+      } as Response;
+    };
+    const twoRecipients = { ...env, WHATSAPP_RECIPIENTS: "+15550001111,+15550002222", WHATSAPP_SEND_CONCURRENCY: "1" };
+
+    await expect(createAdapters({ env: twoRecipients, fetch: doFetch }).whatsapp.publish(token, { text: "Hi" }))
+      .rejects.toMatchObject({ name: "TypeError" });
+  });
 });
 
 describe("connecting an account", () => {

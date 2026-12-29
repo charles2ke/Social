@@ -92,6 +92,19 @@ const cancellable = new Set<PostStatus>(["draft", "scheduled", "failed"]);
 const editable = new Set<PostStatus>(["draft", "scheduled", "failed"]);
 export const isEditable = (status: PostStatus) => editable.has(status);
 
+const hasAffectedChanges = (changes: Partial<PostInput> | undefined) =>
+  changes?.text !== undefined ||
+  changes?.media !== undefined ||
+  changes?.platforms !== undefined ||
+  changes?.platformOverrides !== undefined;
+
+const retainsPublishOutcome = (post: StoredPost) =>
+  post.attempts?.some((attempt) => attempt.status === "pending" || attempt.status === "success") ?? false;
+
+/** A post may be edited only while no platform delivery is pending or already confirmed. */
+export const isEditablePost = (post: StoredPost) =>
+  isEditable(post.status) && !retainsPublishOutcome(post);
+
 const canFinalize = (post: StoredPost) =>
   schedulable.has(post.status) && post.platforms.length > 0 &&
   post.platforms.every((platform) => post.attempts?.some((attempt) => attempt.platform === platform && attempt.status === "success"));
@@ -157,6 +170,7 @@ export function createMemoryPostRepository(): PostRepository {
       const post = posts.get(id);
       if (!post) return undefined;
       if (!editable.has(post.status)) return post;
+      if (retainsPublishOutcome(post) && hasAffectedChanges(changes)) return post;
       const updated = {
         ...withChanges(post, changes),
         ...(changes.scheduledFor !== undefined ? { scheduledFor: changes.scheduledFor.toISOString() } : {}),
@@ -168,6 +182,7 @@ export function createMemoryPostRepository(): PostRepository {
       const post = posts.get(id);
       if (!post) return undefined;
       if (!schedulable.has(post.status)) return post;
+      if (retainsPublishOutcome(post) && hasAffectedChanges(changes)) return post;
       const updated = { ...withChanges(post, changes), status: "scheduled" as const, scheduledFor: scheduledFor.toISOString() };
       validatePublishable(updated);
       return put(updated);
@@ -191,6 +206,7 @@ export function createMemoryPostRepository(): PostRepository {
       const post = posts.get(id);
       if (!post) return undefined;
       if (!schedulable.has(post.status)) return { claimed: false, post };
+      if (retainsPublishOutcome(post) && hasAffectedChanges(changes)) return { claimed: false, post };
       // Claimed synchronously, before the first await, so a concurrent request sees "publishing" and is refused.
       const merged = withChanges(post, changes);
       validatePublishable(merged);
@@ -347,6 +363,7 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
         if (!row) return undefined;
         const post = toPost(row);
         if (!editable.has(post.status)) return post;
+        if (retainsPublishOutcome(post) && hasAffectedChanges(changes)) return post;
         if (post.status === "scheduled") validatePublishable(withChanges(post, changes));
         const updated = await tx.post.update({
           where: { id },
@@ -366,6 +383,7 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
         if (!row) return undefined;
         const post = toPost(row);
         if (!schedulable.has(post.status)) return post;
+        if (retainsPublishOutcome(post) && hasAffectedChanges(changes)) return post;
         validatePublishable(withChanges(post, changes));
         const updated = await tx.post.update({
           where: { id },
@@ -414,6 +432,7 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
         if (!row) return undefined;
         const post = toPost(row);
         if (!schedulable.has(post.status)) return { claimed: false as const, post };
+        if (retainsPublishOutcome(post) && hasAffectedChanges(changes)) return { claimed: false as const, post };
         validatePublishable(withChanges(post, changes));
         const claimed = await claimPost(tx, id, `api-${randomUUID()}`, { data: contentChanges(changes) });
         if (!claimed) throw new Error("Post claim failed while locked");

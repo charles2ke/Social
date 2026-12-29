@@ -11,6 +11,10 @@ describe("publish outcome classification", () => {
     expect(isUnknownPublishError(new DOMException("provider send stalled", name))).toBe(true);
   });
 
+  it("classifies send-phase connection resets as unknown", () => {
+    expect(isUnknownPublishError(new TypeError("fetch failed"))).toBe(true);
+  });
+
   it("classifies pre-publish timeout markers as retryable failures", () => {
     expect(isUnknownPublishError(new PrePublishError(new DOMException("credential refresh stalled", "TimeoutError")))).toBe(false);
   });
@@ -26,6 +30,27 @@ describe("post repository", () => {
     expect(await posts.finalize(draft.id)).toMatchObject({ finalized: false, post: { status: "failed" } });
     await posts.cancel(draft.id);
     expect(await posts.finalize(draft.id)).toMatchObject({ finalized: false, post: { status: "cancelled" } });
+  });
+
+  it("blocks content and target edits while delivery attempts are pending or successful", async () => {
+    const posts = createMemoryPostRepository();
+    const draft = await posts.create({ text: "original", platforms: ["linkedin"] });
+    await posts.publishNow(draft.id, { publish: async () => { throw new DOMException("provider stalled", "TimeoutError"); } });
+    expect(await posts.update(draft.id, { text: "edited" })).toMatchObject({ text: "original", status: "failed" });
+    expect(await posts.schedule(draft.id, new Date(Date.now() + 60_000), { platforms: ["facebook"] })).toMatchObject({ platforms: ["linkedin"], status: "failed" });
+    expect(await posts.publishNow(draft.id, {
+      publish: async () => { throw new Error("should not publish"); },
+    }, { text: "edited" })).toMatchObject({ claimed: false, post: { text: "original", status: "failed" } });
+
+    const pending = await posts.get(draft.id);
+    const reconciliationToken = pending?.attempts?.[0]?.reconciliationToken;
+    expect(reconciliationToken).toBeTruthy();
+    await posts.reconcile(draft.id, "linkedin", {
+      outcome: "published",
+      expectedAttempt: reconciliationToken as string,
+      externalPostId: "confirmed",
+    });
+    expect(await posts.update(draft.id, { media: media })).toMatchObject({ media: [], status: "failed" });
   });
 
   it("validates the current merged post before edits, scheduling and publishing", async () => {

@@ -8,12 +8,19 @@ export class PrePublishError extends Error {
   }
 }
 
-/** Mark timeout and abort errors only when the operation cannot publish a post. */
+/** A send-phase transport failure may have occurred after a provider accepted the post. */
+export function isUnknownPublishOutcome(error: unknown): boolean {
+  if (error instanceof PrePublishError) return false;
+  if (!(error instanceof Error)) return false;
+  return error.name === "TimeoutError" || error.name === "AbortError" || error.name === "TypeError";
+}
+
+/** Mark known setup failures before a provider send has begun. */
 export async function beforePublish<T>(work: () => Promise<T>): Promise<T> {
   try {
     return await work();
   } catch (error) {
-    if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+    if (isUnknownPublishOutcome(error)) {
       throw new PrePublishError(error);
     }
     throw error;

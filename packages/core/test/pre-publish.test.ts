@@ -10,6 +10,18 @@ const timeout = (name: string) => new DOMException('stalled {"access_token":"sec
 const sessionResponse = () => new Response(null, { headers: { location: "https://upload.example/session" } });
 const containerResponse = () => new Response(JSON.stringify({ id: "container-1" }));
 
+describe("send transport classification", () => {
+  it("marks setup TypeError as pre-publish and leaves final send TypeError ambiguous", async () => {
+    const setupFetch = vi.fn().mockRejectedValue(new TypeError("fetch failed"));
+    await expect(createAdapters({ env, fetch: setupFetch }).instagram.publish(token, image)).rejects.toBeInstanceOf(PrePublishError);
+
+    const sendFetch = vi.fn()
+      .mockResolvedValueOnce(containerResponse())
+      .mockRejectedValueOnce(new TypeError("connection reset"));
+    await expect(createAdapters({ env, fetch: sendFetch }).instagram.publish(token, image)).rejects.toMatchObject({ name: "TypeError" });
+  });
+});
+
 describe.each(["TimeoutError", "AbortError"])("pre-publish %s", (name) => {
   it("marks YouTube download failures before starting an upload", async () => {
     const fetch = vi.fn();

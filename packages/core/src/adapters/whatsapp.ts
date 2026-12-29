@@ -1,5 +1,6 @@
 import { requireEnv, type PlatformSpec } from "./base.js";
 import { GRAPH_API, metaOAuth } from "./meta.js";
+import { isUnknownPublishOutcome } from "../publish-error.js";
 
 const DEFAULT_CONCURRENCY = 5;
 
@@ -63,7 +64,7 @@ export const whatsappSpec: PlatformSpec = {
       const ambiguous = sent.find((result) =>
         result.status === "rejected"
         && result.reason instanceof Error
-        && (result.reason.name === "TimeoutError" || result.reason.name === "AbortError")
+        && isUnknownPublishOutcome(result.reason)
       );
       if (ambiguous?.status === "rejected") throw ambiguous.reason;
       const failure = sent.find((result) => result.status === "rejected");

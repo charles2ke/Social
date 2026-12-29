@@ -106,15 +106,13 @@ describe("reconciling unconfirmed attempts", () => {
     await repository.reconcile(post.id, "linkedin", { outcome: "published", expectedAttempt: token, externalPostId: "confirmed" });
 
     await repository.update(post.id, { platforms: ["linkedin", "facebook"] });
+    const edited = await repository.get(post.id);
+    expect(edited).toMatchObject({ status: "failed", platforms: ["linkedin"] });
     const stale = await send(post.id);
-    expect(stale.statusCode).toBe(409);
-    expect(stale.json().post).toMatchObject({ status: "failed", platforms: ["linkedin", "facebook"] });
+    expect(stale.statusCode).toBe(200);
     expect(publish).toHaveBeenCalledTimes(1);
-    await repository.update(post.id, { platforms: ["linkedin"] });
-    const finalized = await send(post.id);
-    expect(finalized.statusCode).toBe(200);
-    expect(finalized.json()).toMatchObject({ post: { status: "published" }, results: [] });
-    expect(finalized.json().post).not.toHaveProperty("lastError");
+    expect(stale.json()).toMatchObject({ post: { status: "published" }, results: [] });
+    expect(stale.json().post).not.toHaveProperty("lastError");
     expect((await send(post.id)).statusCode).toBe(409);
     expect(publish).toHaveBeenCalledTimes(1);
     await app.close();

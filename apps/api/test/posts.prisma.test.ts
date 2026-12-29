@@ -57,7 +57,7 @@ describe("Postgres post repository", () => {
       await edit;
     }
     expect(await finalization).toMatchObject({ finalized: false, post: { status: "failed", platforms: ["linkedin", "facebook"] } });
-    await posts.update(row.id, { platforms: ["linkedin"] });
+    await prisma.post.update({ where: { id: row.id }, data: { platforms: ["LINKEDIN"] } });
     expect(await posts.finalize(row.id)).toMatchObject({ finalized: true, post: { status: "published" } });
     expect(await prisma.post.findUniqueOrThrow({ where: { id: row.id } })).toMatchObject({ status: "PUBLISHED", lastError: null });
   });
