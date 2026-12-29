@@ -4,6 +4,19 @@ import { adminToken, apiOrigin } from "./servers";
 
 test.use({ signedIn: false });
 
+test("shows the composer in the API-free demo without granting API access", async ({ page, request }) => {
+  await page.route(`${apiOrigin}/**`, (route) => route.abort());
+  await page.goto("/");
+
+  await expect(page.getByRole("heading", { name: "Compose once, publish everywhere" })).toBeVisible();
+  await expect(page.getByLabel("Post text")).toBeVisible();
+
+  const response = await request.post(`${apiOrigin}/drafts`, {
+    data: { text: "Unauthenticated demo request", media: [], platforms: ["linkedin"] },
+  });
+  expect(response.status()).toBe(401);
+});
+
 test("drops an expired cached credential and waits to expose admin identity", async ({ page }) => {
   await page.addInitScript((key) => {
     window.sessionStorage.setItem(key, JSON.stringify({

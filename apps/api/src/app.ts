@@ -650,35 +650,64 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     });
   });
 
+  const credentialOperations = new Set<Promise<unknown>>();
+  const trackCredentialOperation = <T>(operation: Promise<T>): Promise<T> => {
+    credentialOperations.add(operation);
+    void operation.then(
+      () => credentialOperations.delete(operation),
+      () => credentialOperations.delete(operation),
+    );
+    return operation;
+  };
   let capture: { minAgeMs: number; promise: Promise<CaptureResult> } | undefined;
+  let captureController: AbortController | undefined;
+  let analyticsClosing = false;
   /** Share a capture only when its age policy is at least as permissive as requested. */
   const captureOnce = (minAgeMs: number): Promise<CaptureResult> => {
+    if (analyticsClosing) return Promise.resolve({ captured: 0, skipped: 0, failed: [] });
     if (capture) {
       if (capture.minAgeMs <= minAgeMs) return capture.promise;
       return capture.promise.then(() => captureOnce(minAgeMs), () => captureOnce(minAgeMs));
     }
+    const controller = new AbortController();
     const active = { minAgeMs, promise: captureSnapshots({
       posts,
       analytics,
       minAgeMs,
+      signal: controller.signal,
       fetchMetrics: async (platform, platformPostId, accountId, signal) => {
-        const account = accountId ? await accounts.get(accountId) : undefined;
-        if (accountId && (!account || account.platform !== platform)) return undefined;
-        if (!account && !config.mockMode) return undefined;
-        const token = account
-          ? await authorizedToken(accounts, account, (stored) => adapters[platform].refreshToken(stored))
-          : { accessToken: "mock", externalId: `mock-${platform}` };
+        if (signal?.aborted) return undefined;
+        const credentials = (async () => {
+          const account = accountId ? await trackCredentialOperation(accounts.get(accountId)) : undefined;
+          if (accountId && (!account || account.platform !== platform)) return undefined;
+          if (!account && !config.mockMode) return undefined;
+          return account
+            ? authorizedToken(
+                accounts,
+                account,
+                (stored, refreshSignal) => adapters[platform].refreshToken(stored, { signal: refreshSignal }),
+                { signal, trackOperation: trackCredentialOperation },
+              )
+            : { accessToken: "mock", externalId: `mock-${platform}` };
+        })();
+        const token = await credentials;
+        if (!token || signal?.aborted) return undefined;
         return adapters[platform].getAnalytics(token, { platformPostId }, { signal });
       },
     }).finally(() => {
-      if (capture === active) capture = undefined;
+      if (capture === active) {
+        capture = undefined;
+        captureController = undefined;
+      }
     }) };
     capture = active;
+    captureController = controller;
     return active.promise;
   };
+  let timer: ReturnType<typeof setInterval> | undefined;
   if (config.analyticsIntervalMs) {
     // Checked more often than captured, so a restart never postpones a snapshot by a whole interval.
-    const timer = setInterval(() => {
+    timer = setInterval(() => {
       captureOnce(config.analyticsIntervalMs).then(
         ({ failed }) => {
           if (failed.length) console.warn(JSON.stringify({ level: "warn", msg: "analytics capture incomplete", failed }));
@@ -687,8 +716,23 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       );
     }, Math.min(config.analyticsIntervalMs, 3_600_000));
     timer.unref();
-    app.addHook("onClose", async () => clearInterval(timer));
   }
+  const beginAnalyticsShutdown = () => {
+    analyticsClosing = true;
+    if (timer) {
+      clearInterval(timer);
+      timer = undefined;
+    }
+    captureController?.abort(new Error("API shutting down"));
+  };
+  app.addHook("preClose", async () => beginAnalyticsShutdown());
+  app.addHook("onClose", async () => {
+    beginAnalyticsShutdown();
+    await capture?.promise.catch(() => undefined);
+    while (credentialOperations.size) {
+      await Promise.allSettled([...credentialOperations]);
+    }
+  });
   const history = async (filter: SnapshotFilter) => {
     const snapshots = await analytics.list(filter);
     const stored = await posts.texts([...new Set(snapshots.map(({ postId }) => postId))]);

@@ -78,6 +78,44 @@ describe("captureSnapshots", () => {
     expect(await capture()).toEqual({ captured: 0, skipped: 1, failed: [] });
   });
 
+  it("limits concurrent target captures while allowing later targets past a stalled request", async () => {
+    const analytics = createMemoryAnalyticsRepository();
+    const attempts = Array.from({ length: 6 }, (_, index) => ({
+      ...attempt,
+      postId: `post-${index}`,
+      externalPostId: `external-${index}`,
+    }));
+    let active = 0;
+    let maximumActive = 0;
+    let releaseFirst!: () => void;
+    const fetchMetrics = vi.fn((_platform, externalPostId: string) => {
+      active++;
+      maximumActive = Math.max(maximumActive, active);
+      return new Promise<{ likes: number }>((resolve) => {
+        const complete = () => {
+          active--;
+          resolve({ likes: 1 });
+        };
+        if (externalPostId === "external-0") releaseFirst = complete;
+        else complete();
+      });
+    });
+    const capture = captureSnapshots({
+      posts: { analyticsAttempts: vi.fn(async () => attempts) },
+      analytics,
+      fetchMetrics,
+      minAgeMs: HOUR,
+      maxConcurrency: 2,
+    });
+
+    await vi.waitFor(() => expect(fetchMetrics).toHaveBeenCalledTimes(attempts.length));
+    expect(maximumActive).toBe(2);
+    expect(active).toBe(1);
+    releaseFirst();
+    expect(await capture).toEqual({ captured: attempts.length, skipped: 0, failed: [] });
+    expect(maximumActive).toBe(2);
+  });
+
   it("checks recency at claim time when another capture finishes after this caller's start time", async () => {
     const analytics = createMemoryAnalyticsRepository();
     const startedAt = new Date(Date.now());

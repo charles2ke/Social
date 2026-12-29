@@ -193,15 +193,29 @@ export async function createAccountRepository(): Promise<AccountRepository> {
 export async function authorizedToken(
   repository: AccountRepository,
   account: ConnectedAccount,
-  refresh: (token: TokenSet) => Promise<TokenSet>,
+  refresh: (token: TokenSet, signal?: AbortSignal) => Promise<TokenSet>,
+  options: {
+    signal?: AbortSignal;
+    trackOperation?: <T>(operation: Promise<T>) => Promise<T>;
+  } = {},
 ): Promise<TokenSet> {
-  const stored = await repository.readToken(account.id);
+  const trackOperation = options.trackOperation ?? ((operation) => operation);
+  const checkCancelled = () => {
+    if (options.signal?.aborted) {
+      throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Credential refresh cancelled");
+    }
+  };
+  checkCancelled();
+  const stored = await trackOperation(repository.readToken(account.id));
+  checkCancelled();
   if (!stored) throw new Error(`No stored token for the connected ${account.platform} account`);
   const { token, revision } = stored;
   if (!isExpired(token)) return token;
-  const refreshed = await refresh(token);
+  const refreshed = await refresh(token, options.signal);
+  checkCancelled();
   if (refreshed.accessToken !== token.accessToken || refreshed.expiresAt !== token.expiresAt) {
-    await repository.writeToken(account.id, refreshed, revision);
+    await trackOperation(repository.writeToken(account.id, refreshed, revision));
   }
+  checkCancelled();
   return refreshed;
 }

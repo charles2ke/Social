@@ -209,7 +209,7 @@ describe("publishing", () => {
     }).linkedin.publish(token, { text: "Clip", mediaUrls: ["https://cdn.example/a.mp4"] });
     expect(bodyOf(calls[0]).registerUploadRequest.recipes).toEqual(["urn:li:digitalmediaRecipe:feedshare-video"]);
     expect(downloadRequests).toEqual([{ maxBytes: 199_999_999 }]);
-    expect(calls[2].url).toBe("https://api.linkedin.com/rest/assets/video-asset-1?fields=mediaArtifacts,recipes,id");
+    expect(calls[2].url).toBe("https://api.linkedin.com/rest/assets/video-asset-1?fields=mediaArtifacts,recipes,id,status");
     expect(calls[2].init?.headers).toMatchObject({ "Linkedin-Version": "202611" });
     expect(bodyOf(calls[3]).specificContent["com.linkedin.ugc.ShareContent"].shareMediaCategory).toBe("VIDEO");
   });
@@ -430,8 +430,8 @@ describe("publishing", () => {
       expect(calls.map((call) => call.url)).toEqual([
         "https://api.linkedin.com/rest/assets?action=registerUpload",
         "https://api.linkedin.com/mediaUpload/video-asset-1",
-        "https://api.linkedin.com/rest/assets/video-asset-1?fields=mediaArtifacts,recipes,id",
-        "https://api.linkedin.com/rest/assets/video-asset-1?fields=mediaArtifacts,recipes,id",
+        "https://api.linkedin.com/rest/assets/video-asset-1?fields=mediaArtifacts,recipes,id,status",
+        "https://api.linkedin.com/rest/assets/video-asset-1?fields=mediaArtifacts,recipes,id,status",
         "https://api.linkedin.com/v2/ugcPosts",
       ]);
     } finally {

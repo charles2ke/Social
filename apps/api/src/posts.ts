@@ -389,15 +389,17 @@ export function createMemoryPostRepository(): PostRepository {
       const results: PlatformOutcome[] = [];
       const errors = claimed.platforms.length ? [] : ["no target platforms — the post cannot be published"];
       for (const platform of claimed.platforms) {
-        if (attempts.get(platform)?.status === "success") continue;
+        const previous = attempts.get(platform);
+        if (previous?.status === "success") continue;
+        let accountId = previous?.accountId;
         try {
-          const accountId = await publisher.accountIdFor?.(platform);
+          accountId ??= await publisher.accountIdFor?.(platform);
           const result = await publisher.publish(platform, draftOf(claimed), accountId ?? null);
           attempts.set(platform, { platform, status: "success", externalPostId: result.platformPostId, completedAt: new Date().toISOString(), ...(accountId ? { accountId } : {}) });
           results.push({ platform, status: "published", platformPostId: result.platformPostId, ...(result.url ? { url: result.url } : {}) });
         } catch (error) {
           const message = redactSecrets(error instanceof Error ? error.message : "Publishing failed");
-          attempts.set(platform, { platform, status: "failed", error: message });
+          attempts.set(platform, { platform, status: "failed", error: message, ...(accountId ? { accountId } : {}) });
           errors.push(`${platform}: ${message}`);
           results.push({ platform, status: "failed", error: message });
         }

@@ -76,6 +76,185 @@ it("queues a manual capture with its shorter interval behind an automatic captur
   }
 });
 
+it("cancels the automatic provider capture, its queued manual pass, and renewal before shutdown", async () => {
+  const accounts = createMemoryAccountRepository();
+  const analytics = createMemoryAnalyticsRepository();
+  const posts = createMemoryPostRepository();
+  const attempts = vi.spyOn(posts, "analyticsAttempts").mockResolvedValue([{
+    postId: "post-shutdown",
+    platform: "linkedin",
+    externalPostId: "external-shutdown",
+    accountId: undefined,
+    completedAt: new Date().toISOString(),
+  }]);
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  let requestSignal: AbortSignal | undefined;
+  let started!: () => void;
+  const requestStarted = new Promise<void>((resolve) => { started = resolve; });
+  vi.spyOn(adapters.linkedin, "getAnalytics").mockImplementation((_token, _post, options) => {
+    requestSignal = options?.signal;
+    started();
+    return new Promise((_resolve, reject) => {
+      options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
+    });
+  });
+  let finishRenewal!: (renewed: boolean) => void;
+  let renewalStarted!: () => void;
+  const renewalIsStarted = new Promise<void>((resolve) => { renewalStarted = resolve; });
+  const renewal = new Promise<boolean>((resolve) => { finishRenewal = resolve; });
+  vi.spyOn(analytics, "renewClaim").mockImplementation(() => {
+    renewalStarted();
+    return renewal;
+  });
+  const addClaimed = vi.spyOn(analytics, "addClaimed");
+  const addFailureClaimed = vi.spyOn(analytics, "addFailureClaimed");
+  const app = await buildApp({
+    config: { ...loadConfig({ MOCK_MODE: "true" }), analyticsIntervalMs: 3_600_000 },
+    accounts, posts, analytics, publisher: createPublisher(accounts, { mockMode: true }),
+  });
+  try {
+    vi.advanceTimersByTime(3_600_000);
+    await requestStarted;
+    await vi.advanceTimersByTimeAsync(20_000);
+    await renewalIsStarted;
+    const manual = app.inject({ method: "POST", url: "/analytics/snapshots", payload: {} });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(attempts).toHaveBeenCalledOnce();
+
+    let closed = false;
+    const closing = app.close().then(() => { closed = true; });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(requestSignal?.aborted).toBe(true);
+    expect(closed).toBe(false);
+    finishRenewal(true);
+    await closing;
+    expect((await manual).json()).toEqual({ captured: 0, skipped: 0, failed: [] });
+
+    expect(addClaimed).not.toHaveBeenCalled();
+    expect(addFailureClaimed).not.toHaveBeenCalled();
+    expect(await analytics.attempted(new Date(0), new Date())).toEqual([]);
+    const target = { postId: "post-shutdown", platform: "linkedin" as const };
+    expect(await analytics.claim(target, { minAgeMs: 0, token: "after-close", leaseMs: 60_000 })).toBe(true);
+    await analytics.releaseClaim(target, "after-close");
+  } finally {
+    finishRenewal(true);
+    await app.close();
+    vi.useRealTimers();
+  }
+});
+
+it("closes despite a stalled refresh and does not persist its late result", async () => {
+  const accounts = createMemoryAccountRepository();
+  const analytics = createMemoryAnalyticsRepository();
+  const posts = createMemoryPostRepository();
+  const account = await accounts.connect("linkedin", { id: "stalled", name: "Stalled" }, {
+    accessToken: "expired-token",
+    refreshToken: "refresh-token",
+    expiresAt: new Date(0),
+  });
+  vi.spyOn(posts, "analyticsAttempts").mockResolvedValue([{
+    postId: "post-stalled",
+    platform: "linkedin",
+    externalPostId: "external-stalled",
+    accountId: account.id,
+    completedAt: new Date().toISOString(),
+  }]);
+  let finishRefresh!: (value: { accessToken: string; expiresAt: Date }) => void;
+  let refreshStarted!: () => void;
+  const started = new Promise<void>((resolve) => { refreshStarted = resolve; });
+  vi.spyOn(adapters.linkedin, "refreshToken").mockImplementation(() => {
+    refreshStarted();
+    return new Promise((resolve) => { finishRefresh = resolve; });
+  });
+  const writeToken = vi.spyOn(accounts, "writeToken");
+  const getAnalytics = vi.spyOn(adapters.linkedin, "getAnalytics");
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const app = await buildApp({
+    config: { ...loadConfig({ MOCK_MODE: "true" }), analyticsIntervalMs: 3_600_000 },
+    accounts, posts, analytics, publisher: createPublisher(accounts, { mockMode: true }),
+  });
+  try {
+    vi.advanceTimersByTime(3_600_000);
+    await started;
+    await app.close();
+    finishRefresh({ accessToken: "refreshed-token", expiresAt: new Date(Date.now() + 3_600_000) });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(writeToken).not.toHaveBeenCalled();
+    expect(getAnalytics).not.toHaveBeenCalled();
+  } finally {
+    await app.close();
+    vi.useRealTimers();
+  }
+});
+
+it("waits for a started credential write before app shutdown completes", async () => {
+  const accounts = createMemoryAccountRepository();
+  const analytics = createMemoryAnalyticsRepository();
+  const posts = createMemoryPostRepository();
+  const account = await accounts.connect("linkedin", { id: "refresh", name: "Refresh" }, {
+    accessToken: "expired-token",
+    refreshToken: "refresh-token",
+    expiresAt: new Date(0),
+  });
+  vi.spyOn(posts, "analyticsAttempts").mockResolvedValue([{
+    postId: "post-refresh",
+    platform: "linkedin",
+    externalPostId: "external-refresh",
+    accountId: account.id,
+    completedAt: new Date().toISOString(),
+  }]);
+  const originalWriteToken = accounts.writeToken.bind(accounts);
+  let finishWrite!: () => void;
+  let writeStarted!: () => void;
+  const writeIsStarted = new Promise<void>((resolve) => { writeStarted = resolve; });
+  const write = new Promise<void>((resolve) => { finishWrite = resolve; });
+  const writeToken = vi.spyOn(accounts, "writeToken").mockImplementation(async (...args) => {
+    writeStarted();
+    await write;
+    await originalWriteToken(...args);
+  });
+  vi.spyOn(adapters.linkedin, "refreshToken").mockResolvedValue({
+    accessToken: "refreshed-token",
+    refreshToken: "refresh-token",
+    expiresAt: new Date(Date.now() + 3_600_000),
+  });
+  const getAnalytics = vi.spyOn(adapters.linkedin, "getAnalytics").mockResolvedValue({ likes: 1 });
+  const addClaimed = vi.spyOn(analytics, "addClaimed");
+  const addFailureClaimed = vi.spyOn(analytics, "addFailureClaimed");
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const app = await buildApp({
+    config: { ...loadConfig({ MOCK_MODE: "true" }), analyticsIntervalMs: 3_600_000 },
+    accounts, posts, analytics, publisher: createPublisher(accounts, { mockMode: true }),
+  });
+  try {
+    vi.advanceTimersByTime(3_600_000);
+    await writeIsStarted;
+    const manual = app.inject({ method: "POST", url: "/analytics/snapshots", payload: {} });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    let closed = false;
+    const closing = app.close().then(() => { closed = true; });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(closed).toBe(false);
+    expect(writeToken).toHaveBeenCalledOnce();
+    expect(getAnalytics).not.toHaveBeenCalled();
+    finishWrite();
+    await closing;
+    expect((await manual).json()).toEqual({ captured: 0, skipped: 0, failed: [] });
+
+    expect(addClaimed).not.toHaveBeenCalled();
+    expect(addFailureClaimed).not.toHaveBeenCalled();
+    expect(await analytics.attempted(new Date(0), new Date())).toEqual([]);
+    const target = { postId: "post-refresh", platform: "linkedin" as const };
+    expect(await analytics.claim(target, { minAgeMs: 0, token: "after-close", leaseMs: 60_000 })).toBe(true);
+    await analytics.releaseClaim(target, "after-close");
+  } finally {
+    finishWrite();
+    await app.close();
+    vi.useRealTimers();
+  }
+});
+
 it("binds publishing credentials to the account recorded on the attempt even if selection changes", async () => {
   const accounts = createMemoryAccountRepository();
   const a = await accounts.connect("linkedin", { id: "a", name: "Original" }, { accessToken: "test-original" });

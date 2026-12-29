@@ -329,3 +329,16 @@ export async function publishTargets(
   }
   return { pending, unconfirmed };
 }
+
+/** Returns the account originally bound to a platform attempt, if any. */
+export async function attemptAccountId(
+  prisma: PrismaClient,
+  postId: string,
+  platform: Platform,
+): Promise<string | null> {
+  const attempt = await prisma.platformPublishAttempt.findUnique({
+    where: { postId_platform: { postId, platform } },
+    select: { accountId: true },
+  });
+  return attempt?.accountId ?? null;
+}

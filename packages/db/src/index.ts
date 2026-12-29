@@ -4,6 +4,7 @@ export type { PrismaClientOptions } from "./client.js";
 export {
   DEFAULT_CLAIM_TIMEOUT_MS,
   DEFAULT_RETRY_BACKOFF_MS,
+  attemptAccountId,
   backoffDelayMs,
   claimDuePosts,
   claimPost,

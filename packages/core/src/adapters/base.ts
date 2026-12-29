@@ -17,6 +17,7 @@ import {
   type Profile,
   type PublishOptions,
   type PublishResult,
+  type RefreshOptions,
   type TextConstraints,
   type TokenSet,
   UnsupportedOperation,
@@ -153,9 +154,10 @@ export class ApiAdapter implements PlatformAdapter {
     return exchangeAuthorizationCode(this.id, this.oauth(), this.env, this.fetch, code);
   }
 
-  async refreshToken(token: TokenSet): Promise<TokenSet> {
+  async refreshToken(token: TokenSet, options: RefreshOptions = {}): Promise<TokenSet> {
+    throwIfAborted(options.signal);
     if (mockMode(this.env)) return { ...token, expiresAt: new Date(Date.now() + 3_600_000) };
-    return refreshAccessToken(this.id, this.oauth(), this.env, this.fetch, token);
+    return refreshAccessToken(this.id, this.oauth(), this.env, this.context(token, options.signal).fetch, token);
   }
 
   async getProfile(token: TokenSet): Promise<Profile> {

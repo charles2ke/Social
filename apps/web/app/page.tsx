@@ -341,7 +341,7 @@ export default function Dashboard() {
   const primaryLabel =
     busy === "submitting" ? "Submitting…" : needsApproval && busy !== "publishing" && busy !== "scheduling" ? "Submit for approval" : busy === "scheduling" ? "Scheduling…" : busy === "publishing" ? "Publishing…" : later ? (post?.status === "scheduled" ? "Update schedule" : "Schedule post") : "Publish now";
 
-  if (viewer.role === "reviewer") {
+  if (viewer.resolved && viewer.role === "reviewer") {
     return (
       <main className="card space-y-2">
         <h1 className="text-2xl font-bold tracking-tight">Nothing to write here</h1>

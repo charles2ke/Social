@@ -260,6 +260,7 @@ export type CaptureResult = {
 const TRACKED_DAYS = 30;
 const CAPTURE_CLAIM_LEASE_MS = 60_000;
 const CAPTURE_FETCH_TIMEOUT_MS = 30_000;
+const CAPTURE_MAX_CONCURRENCY = 5;
 
 /** Stores the current analytics of every recently published post; one platform failing never stops the others. */
 export async function captureSnapshots(options: {
@@ -271,19 +272,31 @@ export async function captureSnapshots(options: {
   minAgeMs: number;
   /** Bounds a platform request and aborts its signal even if the request cannot be interrupted. */
   fetchTimeoutMs?: number;
+  /** Limits concurrent targets; defaults to a small fixed batch. */
+  maxConcurrency?: number;
+  /** Stops starting targets and aborts any active platform requests. */
+  signal?: AbortSignal;
   now?: Date;
 }): Promise<CaptureResult> {
   const { posts, analytics, minAgeMs } = options;
   const fetchTimeoutMs = options.fetchTimeoutMs ?? CAPTURE_FETCH_TIMEOUT_MS;
+  const maxConcurrency = options.maxConcurrency ?? CAPTURE_MAX_CONCURRENCY;
+  const signal = options.signal;
+  if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1) throw new RangeError("maxConcurrency must be a positive integer");
   const now = options.now ?? new Date();
   const recent = new Set((await analytics.attempted(new Date(now.getTime() - minAgeMs), now)).map(targetKey));
+  if (signal?.aborted) return { captured: 0, skipped: 0, failed: [] };
 
-  const result: CaptureResult = { captured: 0, skipped: 0, failed: [] };
-  for (const { postId, platform, externalPostId, accountId } of await posts.analyticsAttempts(new Date(now.getTime() - TRACKED_DAYS * 86_400_000))) {
-    if (!adapters[platform].capabilities.analytics) continue;
+  const targets = (await posts.analyticsAttempts(new Date(now.getTime() - TRACKED_DAYS * 86_400_000)))
+    .filter(({ platform }) => adapters[platform].capabilities.analytics);
+  if (signal?.aborted) return { captured: 0, skipped: 0, failed: [] };
+  const outcomes: CaptureResult[] = targets.map(() => ({ captured: 0, skipped: 0, failed: [] }));
+
+  const captureTarget = async ({ postId, platform, externalPostId, accountId }: typeof targets[number]): Promise<CaptureResult> => {
+    const outcome: CaptureResult = { captured: 0, skipped: 0, failed: [] };
     if (recent.has(targetKey({ postId, platform }))) {
-      result.skipped++;
-      continue;
+      outcome.skipped++;
+      return outcome;
     }
     const target = { postId, platform };
     const token = randomUUID();
@@ -295,22 +308,49 @@ export async function captureSnapshots(options: {
         leaseMs: CAPTURE_CLAIM_LEASE_MS,
       });
     } catch (error) {
-      result.failed.push({ postId, platform, error: redactSecrets(error instanceof Error ? error.message : "Analytics claim failed") });
-      continue;
+      if (!signal?.aborted) {
+        outcome.failed.push({ postId, platform, error: redactSecrets(error instanceof Error ? error.message : "Analytics claim failed") });
+      }
+      return outcome;
     }
     if (!claimed) {
-      result.skipped++;
-      continue;
+      if (!signal?.aborted) outcome.skipped++;
+      return outcome;
+    }
+    if (signal?.aborted) {
+      await analytics.releaseClaim(target, token).catch(() => {});
+      return outcome;
     }
 
+    const renewals = new Set<Promise<unknown>>();
     const heartbeat = setInterval(() => {
-      void analytics.renewClaim(target, token, CAPTURE_CLAIM_LEASE_MS)
-        .catch(() => undefined);
+      if (signal?.aborted) return;
+      let renewal: Promise<unknown>;
+      try {
+        renewal = Promise.resolve(analytics.renewClaim(target, token, CAPTURE_CLAIM_LEASE_MS))
+          .catch(() => undefined);
+      } catch {
+        return;
+      }
+      renewals.add(renewal);
+      void renewal.then(() => renewals.delete(renewal));
     }, Math.max(1_000, Math.floor(CAPTURE_CLAIM_LEASE_MS / 3)));
     heartbeat.unref();
     const controller = new AbortController();
     let timeout: ReturnType<typeof setTimeout> | undefined;
+    let abortListener: (() => void) | undefined;
     try {
+      if (signal?.aborted) throw signal.reason;
+      const cancelled = Symbol("analytics capture cancelled");
+      const cancellation = signal && new Promise<typeof cancelled>((resolve) => {
+        abortListener = () => {
+          const error = signal.reason instanceof Error ? signal.reason : new Error("Analytics capture cancelled");
+          clearInterval(heartbeat);
+          controller.abort(error);
+          resolve(cancelled);
+        };
+        signal.addEventListener("abort", abortListener, { once: true });
+      });
       const request = options.fetchMetrics(platform, externalPostId, accountId, controller.signal);
       const deadline = new Promise<never>((_, reject) => {
         timeout = setTimeout(() => {
@@ -319,31 +359,57 @@ export async function captureSnapshots(options: {
           reject(error);
         }, fetchTimeoutMs);
       });
-      const metrics = await Promise.race([request, deadline]);
-      if (!metrics) {
-        result.skipped++;
-        continue;
+      const pending: Promise<Metrics | undefined>[] = [request, deadline];
+      const outcomeOrCancellation = await Promise.race([...pending, ...(cancellation ? [cancellation] : [])]);
+      if (outcomeOrCancellation === cancelled) {
+        return outcome;
       }
+      const metrics = outcomeOrCancellation;
+      if (!metrics) {
+        outcome.skipped++;
+        return outcome;
+      }
+      if (signal?.aborted) return outcome;
       if (!await analytics.addClaimed(
         { postId, platform, externalPostId, metrics, ...(accountId ? { accountId } : {}) },
         token,
         CAPTURE_CLAIM_LEASE_MS,
       )) {
-        result.skipped++;
-        continue;
+        outcome.skipped++;
+        return outcome;
       }
-      result.captured++;
+      outcome.captured++;
     } catch (error) {
-      result.failed.push({ postId, platform, error: redactSecrets(error instanceof Error ? error.message : "Analytics request failed") });
-      // The post may be gone, or storage down; the other posts still get their turn.
-      await analytics.addFailureClaimed(target, token, CAPTURE_CLAIM_LEASE_MS).catch(() => false);
+      if (!signal?.aborted) {
+        outcome.failed.push({ postId, platform, error: redactSecrets(error instanceof Error ? error.message : "Analytics request failed") });
+        // The post may be gone, or storage down; the other posts still get their turn.
+        await analytics.addFailureClaimed(target, token, CAPTURE_CLAIM_LEASE_MS).catch(() => false);
+      }
     } finally {
       if (timeout) clearTimeout(timeout);
+      if (abortListener) signal?.removeEventListener("abort", abortListener);
       clearInterval(heartbeat);
+      await Promise.allSettled([...renewals]);
       await analytics.releaseClaim(target, token).catch(() => {});
     }
-  }
-  return result;
+    return outcome;
+  };
+
+  let nextTarget = 0;
+  const worker = async () => {
+    while (!signal?.aborted) {
+      const index = nextTarget++;
+      if (index >= targets.length) return;
+      outcomes[index] = await captureTarget(targets[index]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(maxConcurrency, targets.length) }, () => worker()));
+  return outcomes.reduce<CaptureResult>((result, outcome) => {
+    result.captured += outcome.captured;
+    result.skipped += outcome.skipped;
+    result.failed.push(...outcome.failed);
+    return result;
+  }, { captured: 0, skipped: 0, failed: [] });
 }
 
 export const snapshotsCsv = (snapshots: (Snapshot & { text: string })[]) =>

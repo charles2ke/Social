@@ -174,7 +174,7 @@ async function waitForAsset(ctx: AdapterContext, asset: string): Promise<void> {
   for (let attempt = 0; attempt < ASYNC_STATUS_ATTEMPTS; attempt++) {
     throwIfAborted(ctx.signal);
     const response = await ctx.request<AssetStatus>(
-      `${API}/rest/assets/${encodeURIComponent(key)}?fields=mediaArtifacts,recipes,id`,
+      `${API}/rest/assets/${encodeURIComponent(key)}?fields=mediaArtifacts,recipes,id,status`,
       { headers: { "X-Restli-Protocol-Version": "2.0.0", "Linkedin-Version": LINKEDIN_VERSION } },
     );
     const status = response.value ?? response;

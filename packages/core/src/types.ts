@@ -24,6 +24,7 @@ export type PostRef = { platformPostId: string };
 export type Metrics = { impressions?: number; engagements?: number; likes?: number; comments?: number };
 export type PublishOptions = { signal?: AbortSignal };
 export type AnalyticsOptions = { signal?: AbortSignal };
+export type RefreshOptions = { signal?: AbortSignal };
 export class UnsupportedOperation extends Error {
   constructor(public readonly platform: PlatformId, operation: string, reason?: string) {
     super(reason ?? `${platform} does not support ${operation} through its public API`);
@@ -49,7 +50,7 @@ export interface PlatformAdapter {
   textConstraints?: TextConstraints;
   getAuthUrl(state: string): string;
   exchangeCode(code: string): Promise<TokenSet>;
-  refreshToken(t: TokenSet): Promise<TokenSet>;
+  refreshToken(t: TokenSet, options?: RefreshOptions): Promise<TokenSet>;
   getProfile(t: TokenSet): Promise<Profile>;
   publish(t: TokenSet, post: PostDraft, options?: PublishOptions): Promise<PublishResult>;
   getAnalytics?(t: TokenSet, ref: PostRef, options?: AnalyticsOptions): Promise<Metrics>;

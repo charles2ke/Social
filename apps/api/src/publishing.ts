@@ -1,5 +1,5 @@
 import { redactSecrets, type MediaAttachment, type PlatformId, type PostDraft, type PublishResult } from "@social/core";
-import { publishTargets, recordAttempt, renewClaim, type Post, type PrismaClient } from "@social/db";
+import { attemptAccountId, publishTargets, recordAttempt, renewClaim, type Post, type PrismaClient } from "@social/db";
 import { hasOverrides, storedOverrides } from "./overrides.js";
 
 /** When provided, bind credentials to this attempt's account; null means no stored account. */
@@ -97,16 +97,27 @@ export async function publishClaimedPost(options: {
       leaseHeld = claimToken ? await renewClaim(prisma, post.id, claimToken, { claimTimeoutMs }) : true;
       if (!leaseHeld) break;
       const platform = toPlatformId(target);
-      const accountId = await options.accountIdFor?.(platform);
+      const originalAccountId = await attemptAccountId(prisma, post.id, target);
+      let accountId: string | null = originalAccountId;
+      try {
+        accountId = originalAccountId ?? await options.accountIdFor?.(platform) ?? null;
+      } catch (error) {
+        const message = redactSecrets(error instanceof Error ? error.message : "Publishing failed");
+        errors.push(`${platform}: ${message}`);
+        results.push({ platform, status: "failed", error: message });
+        await recordAttempt(prisma, { postId: post.id, platform: target, accountId, status: "FAILED", error: message, completedAt: new Date() });
+        continue;
+      }
+
       // Recorded before the call so a crash in the publish window leaves a
       // PENDING row rather than looking like an attempt that never happened.
-      await recordAttempt(prisma, { postId: post.id, platform: target, accountId: accountId ?? null, status: "PENDING" });
+      await recordAttempt(prisma, { postId: post.id, platform: target, accountId, status: "PENDING" });
       try {
-        const result = await options.publish(platform, draft, accountId ?? null);
+        const result = await options.publish(platform, draft, accountId);
         await recordAttempt(prisma, {
           postId: post.id,
           platform: target,
-          accountId: accountId ?? null,
+          accountId,
           status: "SUCCESS",
           externalPostId: result.platformPostId,
           completedAt: new Date(),
@@ -116,14 +127,7 @@ export async function publishClaimedPost(options: {
         const message = redactSecrets(error instanceof Error ? error.message : "Publishing failed");
         errors.push(`${platform}: ${message}`);
         results.push({ platform, status: "failed", error: message });
-        await recordAttempt(prisma, {
-          postId: post.id,
-          platform: target,
-          accountId: accountId ?? null,
-          status: "FAILED",
-          error: message,
-          completedAt: new Date(),
-        });
+        await recordAttempt(prisma, { postId: post.id, platform: target, accountId, status: "FAILED", error: message, completedAt: new Date() });
       }
     }
   });

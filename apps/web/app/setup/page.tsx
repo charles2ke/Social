@@ -113,6 +113,9 @@ export default function Setup() {
   };
 
   const connected = new Map(accounts.map((account) => [account.platform, account]));
+  const facebookAccounts = accounts.filter((account) => account.platform === "facebook");
+  const facebook = facebookAccounts.find((account) => !account.requiresReconnect) ?? facebookAccounts[0];
+  if (facebook) connected.set("facebook", facebook);
 
   return (
     <main className="space-y-6">
