@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { adapters, redactSecrets, type Metrics, type PlatformId } from "@social/core";
 import { formatCsv } from "./csv.js";
 import { stringEnv } from "./env.js";
@@ -17,10 +18,20 @@ type Target = { postId: string; platform: PlatformId };
 
 export interface AnalyticsRepository {
   add(snapshot: Omit<Snapshot, "capturedAt"> & { accountId?: string }): Promise<void>;
+  /** Persists only while this unexpired claim is still owned, in one atomic operation. */
+  addClaimed(snapshot: Omit<Snapshot, "capturedAt"> & { accountId?: string }, token: string, leaseMs: number): Promise<boolean>;
   /** Remembers a failed capture so it isn't retried straight away. */
   addFailure(target: Target): Promise<void>;
+  /** Records a failure only while this unexpired claim is still owned, atomically. */
+  addFailureClaimed(target: Target, token: string, leaseMs: number): Promise<boolean>;
   /** Targets with a snapshot or a failed capture in the range, both ends inclusive. */
   attempted(from: Date, to: Date): Promise<Target[]>;
+  /** Atomically claims a target unless it is already claimed or recently attempted. */
+  claim(target: Target, options: { minAgeMs: number; token: string; leaseMs: number }): Promise<boolean>;
+  /** Extends a live claim; false means this caller no longer owns it. */
+  renewClaim(target: Target, token: string, leaseMs: number): Promise<boolean>;
+  /** Releases only this caller's claim. */
+  releaseClaim(target: Target, token: string): Promise<void>;
   /** Oldest first, both ends inclusive. */
   list(filter: SnapshotFilter): Promise<Snapshot[]>;
 }
@@ -30,19 +41,61 @@ const targetKey = ({ postId, platform }: Target) => `${platform}:${postId}`;
 export function createMemoryAnalyticsRepository(): AnalyticsRepository {
   const snapshots: Snapshot[] = [];
   const failures: (Target & { at: number })[] = [];
+  const claims = new Map<string, { token: string; expiresAt: number }>();
   const within = (at: number, from: Date, to: Date) => at >= from.getTime() && at <= to.getTime();
   return {
     async add({ postId, platform, externalPostId, metrics }) {
       snapshots.push({ postId, platform, externalPostId, metrics, capturedAt: new Date().toISOString() });
     },
+    async addClaimed(snapshot, token, leaseMs) {
+      const current = claims.get(targetKey(snapshot));
+      if (!current || current.token !== token || current.expiresAt <= Date.now()) return false;
+      current.expiresAt = Date.now() + leaseMs;
+      const { postId, platform, externalPostId, metrics } = snapshot;
+      snapshots.push({ postId, platform, externalPostId, metrics, capturedAt: new Date().toISOString() });
+      return true;
+    },
     async addFailure({ postId, platform }) {
       failures.push({ postId, platform, at: Date.now() });
+    },
+    async addFailureClaimed(target, token, leaseMs) {
+      const current = claims.get(targetKey(target));
+      if (!current || current.token !== token || current.expiresAt <= Date.now()) return false;
+      current.expiresAt = Date.now() + leaseMs;
+      failures.push({ ...target, at: Date.now() });
+      return true;
     },
     async attempted(from, to) {
       return [
         ...snapshots.filter(({ capturedAt }) => within(Date.parse(capturedAt), from, to)),
         ...failures.filter(({ at }) => within(at, from, to)),
       ].map(({ postId, platform }) => ({ postId, platform }));
+    },
+    async claim(target, { minAgeMs, token, leaseMs }) {
+      const key = targetKey(target);
+      const now = Date.now();
+      const current = claims.get(key);
+      if (current && current.expiresAt > now) return false;
+      const from = new Date(now - minAgeMs);
+      const to = new Date(now);
+      const alreadyAttempted = snapshots.some((snapshot) =>
+        snapshot.postId === target.postId && snapshot.platform === target.platform && within(Date.parse(snapshot.capturedAt), from, to),
+      ) || failures.some((failure) =>
+        failure.postId === target.postId && failure.platform === target.platform && within(failure.at, from, to),
+      );
+      if (alreadyAttempted) return false;
+      claims.set(key, { token, expiresAt: now + leaseMs });
+      return true;
+    },
+    async renewClaim(target, token, leaseMs) {
+      const current = claims.get(targetKey(target));
+      if (!current || current.token !== token || current.expiresAt <= Date.now()) return false;
+      current.expiresAt = Date.now() + leaseMs;
+      return true;
+    },
+    async releaseClaim(target, token) {
+      const key = targetKey(target);
+      if (claims.get(key)?.token === token) claims.delete(key);
     },
     async list({ from, to, platform, postId, includeBaseline }) {
       const matching = snapshots.filter((snapshot) => (!platform || snapshot.platform === platform) && (!postId || snapshot.postId === postId));
@@ -73,9 +126,41 @@ export async function createPrismaAnalyticsRepository(options: { prisma?: Prisma
         data: { postId, platform: toPlatformEnum(platform), externalPostId, accountId: accountId ?? null, metrics: { ...metrics } },
       });
     },
+    async addClaimed({ postId, platform, externalPostId, metrics, accountId }, token, leaseMs) {
+      return prisma.$transaction(async (tx) => {
+        const owned = await tx.$queryRaw<{ postId: string }[]>(Prisma.sql`
+          UPDATE analytics_capture_claims
+          SET expires_at = clock_timestamp() + (${leaseMs} * INTERVAL '1 millisecond')
+          WHERE post_id = ${postId} AND platform = ${toPlatformEnum(platform)}::"Platform"
+            AND claim_token = ${token} AND expires_at > clock_timestamp()
+          RETURNING post_id AS "postId"
+        `);
+        if (!owned.length) return false;
+        await tx.analyticsSnapshot.create({
+          data: { postId, platform: toPlatformEnum(platform), externalPostId, accountId: accountId ?? null, metrics: { ...metrics } },
+        });
+        return true;
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+    },
     // A failure is a row without an external post id, which `list` leaves out.
     async addFailure({ postId, platform }) {
       await prisma.analyticsSnapshot.create({ data: { postId, platform: toPlatformEnum(platform), metrics: {} } });
+    },
+    async addFailureClaimed({ postId, platform }, token, leaseMs) {
+      return prisma.$transaction(async (tx) => {
+        const owned = await tx.$queryRaw<{ postId: string }[]>(Prisma.sql`
+          UPDATE analytics_capture_claims
+          SET expires_at = clock_timestamp() + (${leaseMs} * INTERVAL '1 millisecond')
+          WHERE post_id = ${postId} AND platform = ${toPlatformEnum(platform)}::"Platform"
+            AND claim_token = ${token} AND expires_at > clock_timestamp()
+          RETURNING post_id AS "postId"
+        `);
+        if (!owned.length) return false;
+        await tx.analyticsSnapshot.create({
+          data: { postId, platform: toPlatformEnum(platform), metrics: {} },
+        });
+        return true;
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
     },
     async attempted(from, to) {
       const rows = await prisma.analyticsSnapshot.findMany({
@@ -83,6 +168,42 @@ export async function createPrismaAnalyticsRepository(options: { prisma?: Prisma
         select: { postId: true, platform: true },
       });
       return rows.map((row) => ({ postId: row.postId!, platform: row.platform.toLowerCase() as PlatformId }));
+    },
+    async claim({ postId, platform }, { minAgeMs, token, leaseMs }) {
+      return prisma.$transaction(async (tx) => {
+        const claimed = await tx.$queryRaw<{ postId: string }[]>(Prisma.sql`
+          INSERT INTO analytics_capture_claims (post_id, platform, claim_token, expires_at)
+          VALUES (${postId}, ${toPlatformEnum(platform)}::"Platform", ${token},
+            clock_timestamp() + (${leaseMs} * INTERVAL '1 millisecond'))
+          ON CONFLICT (post_id, platform) DO UPDATE
+          SET claim_token = EXCLUDED.claim_token, expires_at = EXCLUDED.expires_at
+          WHERE analytics_capture_claims.expires_at <= clock_timestamp()
+          RETURNING post_id AS "postId"
+        `);
+        if (!claimed.length) return false;
+        const recent = await tx.$queryRaw<{ id: string }[]>(Prisma.sql`
+          SELECT id FROM analytics_snapshots
+          WHERE post_id = ${postId} AND platform = ${toPlatformEnum(platform)}::"Platform"
+            AND captured_at >= clock_timestamp() - (${minAgeMs} * INTERVAL '1 millisecond')
+            AND captured_at <= clock_timestamp()
+          LIMIT 1
+        `);
+        if (!recent.length) return true;
+        await tx.analyticsCaptureClaim.deleteMany({ where: { postId, platform: toPlatformEnum(platform), claimToken: token } });
+        return false;
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+    },
+    async renewClaim({ postId, platform }, token, leaseMs) {
+      const updated = await prisma.$executeRaw(Prisma.sql`
+        UPDATE analytics_capture_claims
+        SET expires_at = clock_timestamp() + (${leaseMs} * INTERVAL '1 millisecond')
+        WHERE post_id = ${postId} AND platform = ${toPlatformEnum(platform)}::"Platform"
+          AND claim_token = ${token} AND expires_at > clock_timestamp()
+      `);
+      return updated > 0;
+    },
+    async releaseClaim({ postId, platform }, token) {
+      await prisma.analyticsCaptureClaim.deleteMany({ where: { postId, platform: toPlatformEnum(platform), claimToken: token } });
     },
     async list({ from, to, platform, postId, includeBaseline }) {
       const where = {
@@ -137,6 +258,7 @@ export type CaptureResult = {
 
 /** Older posts barely change, so polling them would only spend the platforms' API quota. */
 const TRACKED_DAYS = 30;
+const CAPTURE_CLAIM_LEASE_MS = 60_000;
 
 /** Stores the current analytics of every recently published post; one platform failing never stops the others. */
 export async function captureSnapshots(options: {
@@ -159,18 +281,51 @@ export async function captureSnapshots(options: {
       result.skipped++;
       continue;
     }
+    const target = { postId, platform };
+    const token = randomUUID();
+    let claimed: boolean;
+    try {
+      claimed = await analytics.claim(target, {
+        minAgeMs,
+        token,
+        leaseMs: CAPTURE_CLAIM_LEASE_MS,
+      });
+    } catch (error) {
+      result.failed.push({ postId, platform, error: redactSecrets(error instanceof Error ? error.message : "Analytics claim failed") });
+      continue;
+    }
+    if (!claimed) {
+      result.skipped++;
+      continue;
+    }
+
+    const heartbeat = setInterval(() => {
+      void analytics.renewClaim(target, token, CAPTURE_CLAIM_LEASE_MS)
+        .catch(() => undefined);
+    }, Math.max(1_000, Math.floor(CAPTURE_CLAIM_LEASE_MS / 3)));
+    heartbeat.unref();
     try {
       const metrics = await options.fetchMetrics(platform, externalPostId, accountId);
       if (!metrics) {
         result.skipped++;
         continue;
       }
-      await analytics.add({ postId, platform, externalPostId, metrics, ...(accountId ? { accountId } : {}) });
+      if (!await analytics.addClaimed(
+        { postId, platform, externalPostId, metrics, ...(accountId ? { accountId } : {}) },
+        token,
+        CAPTURE_CLAIM_LEASE_MS,
+      )) {
+        result.skipped++;
+        continue;
+      }
       result.captured++;
     } catch (error) {
       result.failed.push({ postId, platform, error: redactSecrets(error instanceof Error ? error.message : "Analytics request failed") });
       // The post may be gone, or storage down; the other posts still get their turn.
-      await analytics.addFailure({ postId, platform }).catch(() => {});
+      await analytics.addFailureClaimed(target, token, CAPTURE_CLAIM_LEASE_MS).catch(() => false);
+    } finally {
+      clearInterval(heartbeat);
+      await analytics.releaseClaim(target, token).catch(() => {});
     }
   }
   return result;

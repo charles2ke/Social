@@ -36,20 +36,21 @@ export type WorkerOptions = {
 export async function runWorkerTick(options: WorkerOptions): Promise<WorkerTickResult> {
   const { prisma } = options;
   const workerId = options.workerId ?? `worker-${randomUUID()}`;
-  const now = options.now ?? new Date();
+  const clock = () => options.now ?? new Date();
+  const now = clock();
   const claimTimeoutMs = options.claimTimeoutMs ?? DEFAULT_CLAIM_TIMEOUT_MS;
 
   const { requeued } = await releaseStaleClaims(prisma, { now });
-  const posts = await claimDuePosts(prisma, workerId, {
-    limit: options.batchSize ?? 5,
-    now,
-    claimTimeoutMs,
-  });
-
+  const processed: string[] = [];
+  let claimed = 0;
   let published = 0;
   let failed = 0;
 
-  for (const post of posts) {
+  while (claimed < (options.batchSize ?? 5)) {
+    const [post] = await claimDuePosts(prisma, workerId, { limit: 1, now: clock(), dueBefore: now, excludeIds: processed, claimTimeoutMs });
+    if (!post) break;
+    processed.push(post.id);
+    claimed++;
     const claimToken = post.claimToken ?? undefined;
     const { leaseHeld, errors } = await publishClaimedPost({
       prisma,
@@ -61,13 +62,13 @@ export async function runWorkerTick(options: WorkerOptions): Promise<WorkerTickR
 
     if (!leaseHeld) continue;
     if (errors.length) {
-      if (await failPost(prisma, post.id, errors.join("; "), { now, ...(claimToken ? { claimToken } : {}) })) failed += 1;
+      if (await failPost(prisma, post.id, errors.join("; "), { now: clock(), ...(claimToken ? { claimToken } : {}) })) failed += 1;
     } else if (await completePost(prisma, post.id, "PUBLISHED", claimToken ? { claimToken } : {})) {
       published += 1;
     }
   }
 
-  return { claimed: posts.length, published, failed, requeued };
+  return { claimed, published, failed, requeued };
 }
 
 /**

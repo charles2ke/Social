@@ -62,6 +62,14 @@ sensitive edge environments; this project isn't one. Prisma's
 scheduler's claim-loop needs (see `claimDuePosts` in
 `packages/db/src/scheduler.ts`, run at `ReadCommitted` isolation).
 
+Analytics capture also uses short-lived PostgreSQL claims keyed by post and
+platform. The claim transaction checks recency against database time, and
+snapshot/failure writes are fenced by claim ownership in the same transaction.
+This coordinates concurrent API replicas and prevents stale workers from
+persisting after a lease expires; claims are recoverable after a process dies.
+The in-memory demo store provides the same serialization within one process
+only.
+
 ## Rejected alternatives
 
 - **SQLite** — rejected for the reliability and security reasons above.

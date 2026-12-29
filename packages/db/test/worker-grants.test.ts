@@ -55,5 +55,6 @@ describe("social_worker grants", () => {
     expect(await can("SELECT", "accounts")).toBe(true);
     expect(await can("UPDATE", "accounts")).toBe(false);
     expect(await can("SELECT", "analytics_snapshots")).toBe(false);
+    expect(await can("SELECT", "analytics_capture_claims")).toBe(false);
   });
 });

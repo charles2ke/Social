@@ -156,4 +156,20 @@ describe("publishing a stored post now", () => {
     expect((await first)?.post.status).toBe("published");
     expect(slow).toHaveBeenCalledTimes(1);
   });
+
+  it("refuses edits once publishNow claims the post", async () => {
+    const posts = createMemoryPostRepository();
+    const draft = await posts.create({ text: "hello", platforms: ["linkedin"] });
+    let finish: () => void = () => undefined;
+    const slow = vi.fn(async (platform: PlatformId) => {
+      await new Promise<void>((resolve) => { finish = resolve; });
+      return published(platform);
+    });
+
+    const publishing = posts.publishNow(draft.id, { publish: slow });
+    expect(await posts.update(draft.id, { text: "changed" })).toMatchObject({ status: "publishing", text: "hello" });
+    finish();
+
+    expect((await publishing)?.post.status).toBe("published");
+  });
 });

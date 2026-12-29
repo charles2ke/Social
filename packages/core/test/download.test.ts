@@ -1,6 +1,6 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAdapters, DownloadError, downloadMedia, isPublicAddress, type Downloader } from "../src/index.js";
 
 let server: Server | undefined;
@@ -27,6 +27,21 @@ describe("isPublicAddress", () => {
 });
 
 describe("downloadMedia", () => {
+  it("rejects an oversized LinkedIn video before registering an upload", async () => {
+    const { base } = await serve((_request, response) => {
+      response.writeHead(200, { "content-type": "video/mp4", "content-length": "200000000" });
+      response.flushHeaders();
+    });
+    const doFetch = vi.fn();
+    const env = { MOCK_MODE: "false", MEDIA_MAX_DOWNLOAD_BYTES: "500000000" };
+    const download: Downloader = (_url, options) => downloadMedia(base, { ...options, isAllowedAddress: onlyLoopback });
+    await expect(createAdapters({ env, fetch: doFetch, download }).linkedin.publish(
+      { accessToken: "t", externalId: "acct-1" },
+      { text: "Clip", mediaUrls: ["https://cdn.example/a.mp4"] },
+    )).rejects.toThrow(/199999999-byte download limit/);
+    expect(doFetch).not.toHaveBeenCalled();
+  });
+
   it("refuses a cloud metadata IP without connecting", async () => {
     await expect(downloadMedia("http://169.254.169.254/latest/meta-data/", { maxBytes: 1024 })).rejects.toThrow(/private or reserved/);
     await expect(downloadMedia("http://[::ffff:169.254.169.254]/", { maxBytes: 1024 })).rejects.toThrow(DownloadError);

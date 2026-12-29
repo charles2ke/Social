@@ -64,6 +64,7 @@ function parseRow(row: number, values: Map<string, string>, now: Date): { post?:
     const override = platformOverrides[platform]?.text;
     const column = override === undefined ? "text" : `text_${platform}`;
     for (const problem of textProblems(platform, adapter.textConstraints, override ?? text)) fail(column, problem);
+    if (!(override ?? text).trim() && !media.length) fail(column, `${platform}: Text or media is required`);
     if (errors.some((error) => error.column === "media_urls")) continue;
     try {
       validateMedia(platform, adapter.capabilities, adapter.mediaConstraints, media);
@@ -71,7 +72,7 @@ function parseRow(row: number, values: Map<string, string>, now: Date): { post?:
       fail("media_urls", error instanceof Error ? error.message : "Incompatible media");
     }
   }
-  if (!text.trim() && !media.length) fail("text", "Text or media is required");
+  if (!platforms.length && !text.trim() && !media.length) fail("text", "Text or media is required");
 
   if (errors.length || !scheduledFor) return { errors };
   return { errors, post: { text, media, platforms, platformOverrides, scheduledFor } };

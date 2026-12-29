@@ -209,7 +209,7 @@ them, including per-platform OAuth credentials. The ones that matter most:
 | `ANALYTICS_SNAPSHOT_HOURS` | `24` | Hours between automatic analytics snapshots; `0` turns them off |
 | `MEDIA_MAX_DOWNLOAD_BYTES` | `268435456` | Most media the API downloads for one YouTube or LinkedIn post, in bytes |
 | `WORKER_POLL_INTERVAL_MS` | `15000` | Scheduler tick cadence |
-| `WORKER_BATCH_SIZE` | `5` | Posts claimed per tick |
+| `WORKER_BATCH_SIZE` | `5` | Most posts processed per tick, each claimed when its turn starts |
 
 ## Authentication
 
@@ -270,9 +270,11 @@ not fetch URLs, so the API downloads each file and uploads it through
 `registerUpload` before creating the share. Facebook connection resolves the
 selected Page and stores its Page access token for subsequent Page API calls.
 LinkedIn requests synchronous image uploads and boundedly checks asynchronous
-video processing before creating the share. If an upload or processing step
-fails, the post is reported as failed for that platform instead of going out
-without its media.
+video processing for up to about five minutes before creating the share. The
+current single-request video upload path is limited to files smaller than
+200 MB; larger files need LinkedIn's multipart upload flow. If an upload or
+processing step fails, the post is reported as failed for that platform instead
+of going out without its media.
 
 ### Connecting an account
 
@@ -351,7 +353,7 @@ response bodies are JSON.
 | `GET /posts/:id/events` | The post's history: who created, edited, submitted, reviewed, scheduled, published or cancelled it |
 | `GET /analytics/:platform/:postId` | Metrics for a published post |
 | `GET /analytics/snapshots` | Stored snapshots, oldest first; optional `from`, `to`, `platform`, `postId` (default the last 90 days, at most 366); `includeBaseline=true` also returns each post/platform's latest snapshot before `from` to seed charts |
-| `POST /analytics/snapshots` | Take a snapshot of recently published posts now |
+| `POST /analytics/snapshots` | Take a snapshot of recently published posts now; Postgres-backed claims coordinate replicas and fence stale writes |
 | `GET /analytics/export.csv` | The same snapshots as a CSV file |
 
 `platformOverrides` replaces the text for individual platforms, for example
@@ -477,8 +479,9 @@ text,platforms,scheduled_for,media_urls,text_linkedin
 
 `text`, `platforms` and `scheduled_for` are required; `scheduled_for` needs a
 UTC offset or `Z`. Separate several platforms or media URLs with `|`, and add
-a `text_<platform>` column to replace the text on one platform. A file holds
-up to 200 posts. When approvals are on, the posts are created as drafts
+a `text_<platform>` column to replace the text on one platform. The `text`
+column may be empty when each selected platform has an override or media.
+A file holds up to 200 posts. When approvals are on, the posts are created as drafts
 awaiting approval, with `scheduled_for` as their planned time.
 
 | Route | Purpose |

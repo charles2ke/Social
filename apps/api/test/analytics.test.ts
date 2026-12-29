@@ -33,7 +33,74 @@ describe("captureSnapshots", () => {
     vi.advanceTimersByTime(HOUR + 1);
     expect(await capture()).toEqual({ captured: 1, skipped: 0, failed: [] });
     expect(fetchMetrics).toHaveBeenLastCalledWith("linkedin", "1", "acc-1");
+    expect((await analytics.list({ from: new Date(0), to: new Date() }))[0]).not.toHaveProperty("accountId");
     expect(posts.analyticsAttempts).toHaveBeenLastCalledWith(new Date(Date.now() - 30 * 24 * HOUR));
+  });
+
+  it("serializes concurrent memory captures for the same target", async () => {
+    const analytics = createMemoryAnalyticsRepository();
+    let finishFetch!: (metrics: { likes: number }) => void;
+    const fetchMetrics = vi.fn(() => new Promise<{ likes: number }>((resolve) => { finishFetch = resolve; }));
+    const capture = () => captureSnapshots({ posts, analytics, fetchMetrics, minAgeMs: HOUR });
+
+    const firstCapture = capture();
+    await vi.waitFor(() => expect(fetchMetrics).toHaveBeenCalledOnce());
+    expect(await capture()).toEqual({ captured: 0, skipped: 1, failed: [] });
+    expect(fetchMetrics).toHaveBeenCalledOnce();
+
+    finishFetch({ likes: 1 });
+    expect(await firstCapture).toEqual({ captured: 1, skipped: 0, failed: [] });
+    expect(await capture()).toEqual({ captured: 0, skipped: 1, failed: [] });
+  });
+
+  it("checks recency at claim time when another capture finishes after this caller's start time", async () => {
+    const analytics = createMemoryAnalyticsRepository();
+    const startedAt = new Date(Date.now());
+    let finishFetch!: (metrics: { likes: number }) => void;
+    const fetchMetrics = vi.fn(() => new Promise<{ likes: number }>((resolve) => { finishFetch = resolve; }));
+    const firstCapture = captureSnapshots({ posts, analytics, fetchMetrics, minAgeMs: HOUR, now: startedAt });
+    await vi.waitFor(() => expect(fetchMetrics).toHaveBeenCalledOnce());
+
+    vi.setSystemTime(new Date(startedAt.getTime() + 1_000));
+    finishFetch({ likes: 1 });
+    expect(await firstCapture).toEqual({ captured: 1, skipped: 0, failed: [] });
+
+    expect(await captureSnapshots({
+      posts,
+      analytics,
+      fetchMetrics: vi.fn(async () => ({ likes: 2 })),
+      minAgeMs: HOUR,
+      now: startedAt,
+    })).toEqual({ captured: 0, skipped: 1, failed: [] });
+    expect(fetchMetrics).toHaveBeenCalledOnce();
+  });
+
+  it("does not persist results from a claim that expired and was taken over", async () => {
+    const analytics = createMemoryAnalyticsRepository();
+    let finishFetch!: (metrics: { likes: number }) => void;
+    const fetchMetrics = () => new Promise<{ likes: number }>((resolve) => { finishFetch = resolve; });
+    const oldCapture = captureSnapshots({ posts, analytics, fetchMetrics, minAgeMs: HOUR });
+    await vi.waitFor(() => expect(finishFetch).toBeTypeOf("function"));
+
+    vi.setSystemTime(new Date(Date.now() + 60_001));
+    const target = { postId: attempt.postId, platform: attempt.platform };
+    expect(await analytics.claim(target, { minAgeMs: HOUR, token: "replacement", leaseMs: 60_000 })).toBe(true);
+    finishFetch({ likes: 1 });
+
+    expect(await oldCapture).toEqual({ captured: 0, skipped: 1, failed: [] });
+    expect(await analytics.list({ from: new Date(0), to: new Date(Date.now() + HOUR) })).toEqual([]);
+    expect(await analytics.attempted(new Date(0), new Date(Date.now() + HOUR))).toEqual([]);
+  });
+
+  it("does not record a failed-attempt marker from an expired claim", async () => {
+    const analytics = createMemoryAnalyticsRepository();
+    const target = { postId: attempt.postId, platform: attempt.platform };
+    expect(await analytics.claim(target, { minAgeMs: HOUR, token: "old", leaseMs: 60_000 })).toBe(true);
+
+    vi.setSystemTime(new Date(Date.now() + 60_001));
+    expect(await analytics.claim(target, { minAgeMs: HOUR, token: "replacement", leaseMs: 60_000 })).toBe(true);
+    expect(await analytics.addFailureClaimed(target, "old", 60_000)).toBe(false);
+    expect(await analytics.attempted(new Date(0), new Date(Date.now() + HOUR))).toEqual([]);
   });
 });
 

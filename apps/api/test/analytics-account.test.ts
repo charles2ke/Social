@@ -13,7 +13,7 @@ it("captures with the publishing account, never the replacement account, and ski
   const accounts = createMemoryAccountRepository();
   const analytics = createMemoryAnalyticsRepository();
   const posts = createMemoryPostRepository();
-  const add = vi.spyOn(analytics, "add");
+  const add = vi.spyOn(analytics, "addClaimed");
   const metrics = vi.spyOn(adapters.linkedin, "getAnalytics").mockResolvedValue({ likes: 3 });
   const publish = vi.spyOn(adapters.linkedin, "publish").mockResolvedValue({ platformPostId: "original-post", publishedAt: new Date() });
   const a = await accounts.connect("linkedin", { id: "a", name: "Original" }, { accessToken: "test-original" });
@@ -33,7 +33,7 @@ it("captures with the publishing account, never the replacement account, and ski
     expect((await accounts.findByPlatform("linkedin"))?.id).toBe(b.id);
     expect((await app.inject({ method: "POST", url: "/analytics/snapshots", payload: {} })).json()).toEqual({ captured: 1, skipped: 0, failed: [] });
     expect(metrics).toHaveBeenCalledWith(expect.objectContaining({ accessToken: "test-original-reconnected" }), { platformPostId: "original-post" });
-    expect(add).toHaveBeenCalledWith(expect.objectContaining({ accountId: a.id }));
+    expect(add).toHaveBeenCalledWith(expect.objectContaining({ accountId: a.id }), expect.any(String), expect.any(Number));
   } finally {
     await app.close();
   }

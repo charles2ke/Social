@@ -173,8 +173,17 @@ describe("publishing", () => {
       { body: { status: "ALLOWED", recipes: [{ status: "AVAILABLE" }] } },
       { body: { id: "urn:li:share:3" } },
     ]);
-    await createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, { text: "Clip", mediaUrls: ["https://cdn.example/a.mp4"] });
+    const downloadRequests: { maxBytes: number }[] = [];
+    await createAdapters({
+      env: { ...env, MEDIA_MAX_DOWNLOAD_BYTES: "500000000" },
+      fetch: doFetch,
+      download: async (_url, options) => {
+        downloadRequests.push({ maxBytes: options.maxBytes });
+        return { bytes: new Uint8Array([1]), contentType: "video/mp4" };
+      },
+    }).linkedin.publish(token, { text: "Clip", mediaUrls: ["https://cdn.example/a.mp4"] });
     expect(bodyOf(calls[0]).registerUploadRequest.recipes).toEqual(["urn:li:digitalmediaRecipe:feedshare-video"]);
+    expect(downloadRequests).toEqual([{ maxBytes: 199_999_999 }]);
     expect(calls[2].url).toContain("/v2/assets/");
     expect(bodyOf(calls[3]).specificContent["com.linkedin.ugc.ShareContent"].shareMediaCategory).toBe("VIDEO");
   });
@@ -208,24 +217,54 @@ describe("publishing", () => {
   });
 
   it("waits until every LinkedIn video recipe is available", async () => {
-    const { calls, doFetch } = stubFetch([
-      registered("urn:v"),
-      { status: 201, body: "" },
-      { body: { status: "ALLOWED", recipes: [{ status: "AVAILABLE" }, { status: "PROCESSING" }] } },
-      { body: { status: "ALLOWED", recipes: [{ status: "AVAILABLE" }, { status: "AVAILABLE" }] } },
-      { body: { id: "urn:li:share:3" } },
-    ]);
-    await createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, {
-      text: "Clip",
-      mediaUrls: ["https://cdn.example/a.mp4"],
-    });
-    expect(calls.map((call) => call.url)).toEqual([
-      "https://api.linkedin.com/v2/assets?action=registerUpload",
-      "https://api.linkedin.com/mediaUpload/urn:v",
-      "https://api.linkedin.com/v2/assets/urn%3Av?fields=status,recipes",
-      "https://api.linkedin.com/v2/assets/urn%3Av?fields=status,recipes",
-      "https://api.linkedin.com/v2/ugcPosts",
-    ]);
+    vi.useFakeTimers();
+    try {
+      const { calls, doFetch } = stubFetch([
+        registered("urn:v"),
+        { status: 201, body: "" },
+        { body: { status: "ALLOWED", recipes: [{ status: "AVAILABLE" }, { status: "PROCESSING" }] } },
+        { body: { status: "ALLOWED", recipes: [{ status: "AVAILABLE" }, { status: "AVAILABLE" }] } },
+        { body: { id: "urn:li:share:3" } },
+      ]);
+      const publishing = createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, {
+        text: "Clip",
+        mediaUrls: ["https://cdn.example/a.mp4"],
+      });
+      await vi.runAllTimersAsync();
+      await publishing;
+      expect(calls.map((call) => call.url)).toEqual([
+        "https://api.linkedin.com/v2/assets?action=registerUpload",
+        "https://api.linkedin.com/mediaUpload/urn:v",
+        "https://api.linkedin.com/v2/assets/urn%3Av?fields=status,recipes",
+        "https://api.linkedin.com/v2/assets/urn%3Av?fields=status,recipes",
+        "https://api.linkedin.com/v2/ugcPosts",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("allows LinkedIn video processing to take several minutes", async () => {
+    vi.useFakeTimers();
+    try {
+      const { calls, doFetch } = stubFetch([
+        registered("urn:v"),
+        { status: 201, body: "" },
+        ...Array.from({ length: 12 }, () => ({ body: { status: "ALLOWED", recipes: [{ status: "PROCESSING" }] } })),
+        { body: { status: "ALLOWED", recipes: [{ status: "AVAILABLE" }] } },
+        { body: { id: "urn:li:share:3" } },
+      ]);
+      const publishing = createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, {
+        text: "Clip",
+        mediaUrls: ["https://cdn.example/a.mp4"],
+      });
+      await vi.runAllTimersAsync();
+      await publishing;
+      expect(calls.filter(({ url }) => url.includes("/v2/assets/"))).toHaveLength(13);
+      expect(calls.at(-1)?.url).toBe("https://api.linkedin.com/v2/ugcPosts");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each(["BLOCKED", "ABANDONED"])("does not share a LinkedIn asset whose serving status is %s", async (status) => {
@@ -247,7 +286,7 @@ describe("publishing", () => {
       const { calls, doFetch } = stubFetch([
         registered("urn:v"),
         { status: 201, body: "" },
-        ...Array.from({ length: 10 }, () => ({ body: { status: "ALLOWED", recipes } })),
+        ...Array.from({ length: 30 }, () => ({ body: { status: "ALLOWED", recipes } })),
       ]);
       const publishing = createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, {
         text: "Clip",
@@ -257,7 +296,7 @@ describe("publishing", () => {
       await vi.runAllTimersAsync();
       expect(await outcome).toBeInstanceOf(Error);
       expect(await outcome).toMatchObject({ message: expect.stringMatching(/did not become ready/) });
-      expect(calls).toHaveLength(12);
+      expect(calls).toHaveLength(32);
       expect(calls.some(({ url }) => url.endsWith("/ugcPosts"))).toBe(false);
     } finally {
       vi.useRealTimers();

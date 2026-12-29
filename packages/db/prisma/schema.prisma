@@ -122,9 +122,10 @@ model Post {
   approvalNote   String?        @map("approval_note")
   approvalSubmissionId String?  @map("approval_submission_id")
 
-  attempts  PlatformPublishAttempt[]
-  events    PostEvent[]
-  analytics AnalyticsSnapshot[]
+  attempts               PlatformPublishAttempt[]
+  events                 PostEvent[]
+  analytics              AnalyticsSnapshot[]
+  analyticsCaptureClaims AnalyticsCaptureClaim[]
 
   @@index([status, scheduledFor])
   @@index([status, claimExpiresAt])
@@ -200,4 +201,19 @@ model AnalyticsSnapshot {
   @@index([capturedAt])
   @@index([postId, platform, capturedAt])
   @@map("analytics_snapshots")
+}
+
+/// Short-lived, per-post/platform leases prevent separate API replicas from
+/// fetching the same analytics target at once. Claims are deleted on release;
+/// an expired claim is replaced after a process dies.
+model AnalyticsCaptureClaim {
+  postId     String   @map("post_id")
+  post       Post     @relation(fields: [postId], references: [id], onDelete: Cascade)
+  platform   Platform
+  claimToken String  @map("claim_token")
+  expiresAt  DateTime @map("expires_at") @db.Timestamptz
+
+  @@id([postId, platform])
+  @@index([expiresAt])
+  @@map("analytics_capture_claims")
 }

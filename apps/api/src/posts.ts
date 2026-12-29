@@ -23,7 +23,12 @@ export type PostEventAction = "created" | "edited" | "submitted" | "approved" | 
 export type PostEvent = { actor: string; actorId?: string; action: PostEventAction; detail?: string; createdAt: string };
 
 /** Who is making a change, and whether content must be approved before it is queued or published. */
-export type ActionContext = { actor: string; actorId?: string; requireApproval: boolean };
+export type ActionContext = {
+  actor: string;
+  actorId?: string;
+  role?: "admin" | "editor" | "reviewer";
+  requireApproval: boolean;
+};
 
 export type AnalyticsAttempt = {
   postId: string;
@@ -74,6 +79,10 @@ export type PublishNowResult =
   /** The post's status did not allow publishing; it is returned unchanged. */
   | { claimed: false; post: StoredPost };
 
+export type DirectPublishOutcome =
+  | { platform: PlatformId; status: "published"; platformPostId: string; publishedAt: Date; url?: string }
+  | { platform: PlatformId; status: "failed"; error: string };
+
 export type ReviewResult =
   | { ok: true; post: StoredPost }
   /** The post was not in a state that allows the decision; it is returned unchanged. */
@@ -121,6 +130,8 @@ export interface PostRepository {
    * automatically, the caller decides whether to retry or reschedule.
    */
   publishNow(id: string, publisher: PostPublisher, changes?: PostChanges, context?: ActionContext): Promise<PublishNowResult | undefined>;
+  /** Publishes unsaved content after atomically revalidating the team policy. */
+  publishDirect(draft: PostDraft & { platforms: readonly PlatformId[] }, publisher: PostPublisher, context?: ActionContext): Promise<DirectPublishOutcome[]>;
   /**
    * Submits a draft, scheduled or failed post's current content for approval.
    * A scheduled post stays queued for its time while it is reviewed.
@@ -183,6 +194,12 @@ function withChanges(post: StoredPost, changes: PostChanges = {}): StoredPost {
 }
 
 export class PostValidationError extends Error {}
+export class ActorRevalidationError extends Error {
+  constructor(public readonly status: 401 | 403, message: string) {
+    super(message);
+    this.name = "ActorRevalidationError";
+  }
+}
 export class ApprovalRequiredError extends Error {
   constructor() {
     super("This content must be approved before it can be scheduled or published — save it as a draft and submit it for approval");
@@ -388,6 +405,27 @@ export function createMemoryPostRepository(): PostRepository {
       else delete settled.lastError;
       return { claimed: true, post: put(settled), results };
     },
+    async publishDirect(draft, publisher, context) {
+      if (context?.requireApproval) throw new ApprovalRequiredError();
+      return Promise.all(draft.platforms.map(async (platform) => {
+        try {
+          const result = await publisher.publish(platform, draft);
+          return {
+            platform,
+            status: "published" as const,
+            platformPostId: result.platformPostId,
+            publishedAt: result.publishedAt,
+            ...(result.url ? { url: result.url } : {}),
+          };
+        } catch (error) {
+          return {
+            platform,
+            status: "failed" as const,
+            error: redactSecrets(error instanceof Error ? error.message : "Publishing failed"),
+          };
+        }
+      }));
+    },
   };
 }
 
@@ -455,11 +493,28 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
   };
 
   const find = async (id: string) => prisma.post.findUnique({ where: { id }, include: { attempts: true } });
-  const withLockedPost = <T>(id: string, work: (tx: Prisma.TransactionClient, row: PostRow | null) => Promise<T>) =>
+  const effectiveContext = async (tx: Prisma.TransactionClient, context: ActionContext | undefined) => {
+    let actor = context?.actor ?? "system";
+    let role = context?.role;
+    if (context?.actorId && context.actorId !== "admin" && context.actorId !== "system") {
+      const member = await tx.member.findUnique({ where: { id: context.actorId } });
+      if (!member) throw new ActorRevalidationError(401, "Unauthorized");
+      actor = member.name;
+      role = member.role.toLowerCase() as "editor" | "reviewer";
+      if (context.role && context.role !== role) {
+        throw new ActorRevalidationError(403, `Your role (${context.role}) does not allow this`);
+      }
+    }
+    return { ...(context ?? {}), actor, role, requireApproval: Boolean(context?.requireApproval) || (await tx.member.count()) > 0 } as ActionContext;
+  };
+  const withLockedApprovalPost = <T>(id: string, context: ActionContext | undefined, work: (tx: Prisma.TransactionClient, row: PostRow | null, context: ActionContext) => Promise<T>) =>
     prisma.$transaction(async (tx) => {
+      // SHARE conflicts with member inserts/deletes, making the approval-policy
+      // read and the post transition atomic against membership changes.
+      await tx.$executeRaw`LOCK TABLE members IN SHARE MODE`;
       await tx.$queryRaw`SELECT id FROM posts WHERE id = ${id} FOR UPDATE`;
       const row = await tx.post.findUnique({ where: { id }, include: { attempts: true } });
-      return work(tx, row);
+      return work(tx, row, await effectiveContext(tx, context));
     }, { isolationLevel: "ReadCommitted" });
   const contentChanges = (changes?: PostChanges) => ({
     ...(changes?.text !== undefined ? { content: changes.text } : {}),
@@ -513,19 +568,28 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
       }));
     },
     async create(input, context) {
-      if (input.scheduledFor) {
-        validatePublishable({ text: input.text, platforms: input.platforms ?? [], platformOverrides: input.platformOverrides });
-        assertApproved({}, context);
-      }
-      const row = await prisma.post.create({
-        data: {
-          ...createData(input),
-          status: input.scheduledFor ? "SCHEDULED" : "DRAFT",
-          events: { create: [event(context, "created"), ...(input.scheduledFor ? [event(context, "scheduled", input.scheduledFor.toISOString())] : [])] },
-        },
-        include: { attempts: true },
-      });
-      return toPost(row);
+      return prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`LOCK TABLE members IN SHARE MODE`;
+        const effective = await effectiveContext(tx, context);
+        if (input.scheduledFor) {
+          validatePublishable({ text: input.text, platforms: input.platforms ?? [], platformOverrides: input.platformOverrides });
+          assertApproved({}, effective);
+        }
+        const row = await tx.post.create({
+          data: {
+            ...createData(input),
+            status: input.scheduledFor ? "SCHEDULED" : "DRAFT",
+            events: {
+              create: [
+                event(effective, "created"),
+                ...(input.scheduledFor ? [event(effective, "scheduled", input.scheduledFor.toISOString())] : []),
+              ],
+            },
+          },
+          include: { attempts: true },
+        });
+        return toPost(row);
+      }, { isolationLevel: "ReadCommitted" });
     },
     async createMany(inputs, context) {
       for (const input of inputs) validatePublishable({ text: input.text, platforms: input.platforms ?? [], platformOverrides: input.platformOverrides });
@@ -533,15 +597,16 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
         // Member INSERT/DELETE takes ROW EXCLUSIVE, which conflicts with SHARE.
         // Keep the policy read and the entire queue creation before or after it.
         await tx.$executeRaw`LOCK TABLE members IN SHARE MODE`;
-        const requireApproval = Boolean(context?.requireApproval) || (await tx.member.count()) > 0;
+        const effective = await effectiveContext(tx, context);
+        const requireApproval = effective.requireApproval;
         const created: StoredPost[] = [];
         for (const input of inputs) {
           const row = await tx.post.create({
             data: {
               ...createData(input),
               status: requireApproval ? "DRAFT" : "SCHEDULED",
-              ...(requireApproval ? pending(context) : {}),
-              events: { create: [event(context, "created"), requireApproval ? event(context, "submitted") : event(context, "scheduled", input.scheduledFor.toISOString())] },
+              ...(requireApproval ? pending(effective) : {}),
+              events: { create: [event(effective, "created"), requireApproval ? event(effective, "submitted") : event(effective, "scheduled", input.scheduledFor.toISOString())] },
             },
             include: { attempts: true },
           });
@@ -551,13 +616,13 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
       }, { isolationLevel: "ReadCommitted", timeout: 60_000 });
     },
     async update(id, changes, context) {
-      return withLockedPost(id, async (tx, row) => {
+      return withLockedApprovalPost(id, context, async (tx, row, effective) => {
         if (!row) return undefined;
         const post = toPost(row);
         if (!editable.has(post.status)) return post;
         const merged = withChanges(post, changes);
         const scheduledFor = plannedTime(post, changes.scheduledFor);
-        const unschedule = mustUnschedule(post, merged, scheduledFor, context);
+        const unschedule = mustUnschedule(post, merged, scheduledFor, effective);
         if (post.status === "scheduled" && !unschedule) validatePublishable(merged);
         assertTimed(post, unschedule, scheduledFor);
         const updated = await tx.post.update({
@@ -567,7 +632,7 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
             ...approvalReset(post, merged),
             ...(scheduledFor !== undefined ? { scheduledFor, nextAttemptAt: null } : {}),
             ...(unschedule ? { status: "DRAFT", nextAttemptAt: null } : {}),
-            events: { create: event(context, "edited", editDetail(unschedule, scheduledFor)) },
+            events: { create: event(effective, "edited", editDetail(unschedule, scheduledFor)) },
           },
           include: { attempts: true },
         });
@@ -577,19 +642,19 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
     async schedule(id, scheduledFor, changes, context) {
       // Requeuing starts a fresh retry budget, so a failed post that exhausted
       // its attempts gets the full set again rather than a single try.
-      return withLockedPost(id, async (tx, row) => {
+      return withLockedApprovalPost(id, context, async (tx, row, effective) => {
         if (!row) return undefined;
         const post = toPost(row);
         if (!schedulable.has(post.status)) return post;
         const merged = withChanges(post, changes);
         validatePublishable(merged);
-        assertApproved(merged, context);
+        assertApproved(merged, effective);
         const updated = await tx.post.update({
           where: { id },
           data: {
             ...contentChanges(changes),
             ...approvalReset(post, merged),
-            events: { create: event(context, "scheduled", scheduledFor.toISOString()) },
+            events: { create: event(effective, "scheduled", scheduledFor.toISOString()) },
             status: "SCHEDULED",
             scheduledFor,
             attemptCount: 0,
@@ -606,32 +671,33 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
       // A post the worker already claimed is mid-publish; cancelling it would
       // not stop the in-flight platform calls, so the update is conditional on
       // a still-cancellable status rather than on a separate status read.
-      await prisma.$transaction(async (tx) => {
+      await withLockedApprovalPost(id, context, async (tx, row, effective) => {
+        if (!row) return;
         const { count } = await tx.post.updateMany({
           where: { id, status: { in: [...cancellable].map(toStatusEnum) } },
           data: { status: "CANCELLED", scheduledFor: null, nextAttemptAt: null, claimExpiresAt: null, claimToken: null },
         });
-        if (count) await tx.postEvent.create({ data: { postId: id, ...event(context, "cancelled") } });
+        if (count) await tx.postEvent.create({ data: { postId: id, ...event(effective, "cancelled") } });
       });
       const row = await find(id);
       return row ? toPost(row) : undefined;
     },
     async submit(id, context) {
-      return withLockedPost(id, async (tx, row): Promise<ReviewResult | undefined> => {
+      return withLockedApprovalPost(id, context, async (tx, row, effective): Promise<ReviewResult | undefined> => {
         if (!row) return undefined;
         const post = toPost(row);
         if (!canSubmit(post)) return { ok: false, post };
         validatePublishable(post);
         const updated = await tx.post.update({
           where: { id },
-          data: { ...pending(context), events: { create: event(context, "submitted") } },
+          data: { ...pending(effective), events: { create: event(effective, "submitted") } },
           include: { attempts: true },
         });
         return { ok: true, post: toPost(updated) };
       });
     },
     async review(id, { approve, submissionId, submittedAt, note }, context) {
-      return withLockedPost(id, async (tx, row): Promise<ReviewResult | undefined> => {
+      return withLockedApprovalPost(id, context, async (tx, row, effective): Promise<ReviewResult | undefined> => {
         if (!row) return undefined;
         const post = toPost(row);
         if (!canReview(post, submissionId, submittedAt)) return { ok: false, post };
@@ -639,11 +705,11 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
           where: { id },
           data: {
             approvalStatus: approve ? "APPROVED" : "REJECTED",
-            approvalBy: actorOf(context),
+            approvalBy: actorOf(effective),
             approvalAt: new Date(),
             approvalNote: note || null,
             ...(!approve && post.status === "scheduled" ? { status: "DRAFT", nextAttemptAt: null } : {}),
-            events: { create: event(context, approve ? "approved" : "rejected", note) },
+            events: { create: event(effective, approve ? "approved" : "rejected", note) },
           },
           include: { attempts: true },
         });
@@ -663,16 +729,16 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
     async publishNow(id, publisher, changes, context) {
       // The claim is the same lease the worker uses, so the worker can neither
       // pick the post up mid-publish nor lose it if this process dies.
-      const result = await withLockedPost(id, async (tx, row) => {
+      const result = await withLockedApprovalPost(id, context, async (tx, row, effective) => {
         if (!row) return undefined;
         const post = toPost(row);
         if (!schedulable.has(post.status)) return { claimed: false as const, post };
         const merged = withChanges(post, changes);
         validatePublishable(merged);
-        assertApproved(merged, context);
+        assertApproved(merged, effective);
         const claimed = await claimPost(tx, id, `api-${randomUUID()}`, { data: { ...contentChanges(changes), ...approvalReset(post, merged) } });
         if (!claimed) throw new Error("Post claim failed while locked");
-        await tx.postEvent.create({ data: { postId: id, ...event(context, "publish_requested") } });
+        await tx.postEvent.create({ data: { postId: id, ...event(effective, "publish_requested") } });
         return { claimed: true as const, post: claimed };
       });
       if (!result || !result.claimed) return result;
@@ -694,6 +760,31 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
       }
       const row = await find(id);
       return row ? { claimed: true, post: toPost(row), results: outcome.results } : undefined;
+    },
+    async publishDirect(draft, publisher, context) {
+      await prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`LOCK TABLE members IN SHARE MODE`;
+        const effective = await effectiveContext(tx, context);
+        if (effective.requireApproval) throw new ApprovalRequiredError();
+      }, { isolationLevel: "ReadCommitted" });
+      return Promise.all(draft.platforms.map(async (platform) => {
+        try {
+          const result = await publisher.publish(platform, draft);
+          return {
+            platform,
+            status: "published" as const,
+            platformPostId: result.platformPostId,
+            publishedAt: result.publishedAt,
+            ...(result.url ? { url: result.url } : {}),
+          };
+        } catch (error) {
+          return {
+            platform,
+            status: "failed" as const,
+            error: redactSecrets(error instanceof Error ? error.message : "Publishing failed"),
+          };
+        }
+      }));
     },
   };
 }

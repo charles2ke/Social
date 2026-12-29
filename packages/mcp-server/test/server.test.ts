@@ -1,6 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createApiClient } from "../src/client.js";
 import { createServer } from "../src/server.js";
 
@@ -60,6 +60,17 @@ describe("MCP server", () => {
 });
 
 describe("API client", () => {
+  it("allows extra time for upload and multi-minute video processing", async () => {
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const api = createApiClient({ baseUrl: "http://api.test", fetch: async () => json({}) });
+      await api.request("POST", "publish", {});
+      expect(timeout).toHaveBeenCalledWith(900_000);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
   it("rejects unsafe API URLs and explains unreachable APIs", async () => {
     expect(() => createApiClient({ baseUrl: "file:///etc/passwd" })).toThrow(/http\(s\)/);
     expect(() => createApiClient({ baseUrl: "http://user:pass@api.test" })).toThrow(/credentials/);

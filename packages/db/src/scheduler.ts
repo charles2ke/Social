@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Platform, Post, Prisma, PrismaClient } from "@prisma/client";
+import { Prisma, type Platform, type Post, type PrismaClient } from "@prisma/client";
 
 /** Default lease length: how long a claim stays valid before a reaper may take it back. */
 export const DEFAULT_CLAIM_TIMEOUT_MS = 5 * 60_000;
@@ -29,10 +29,11 @@ export function backoffDelayMs(attempt: number, base = DEFAULT_RETRY_BACKOFF_MS)
 export async function claimDuePosts(
   prisma: PrismaClient,
   workerId: string,
-  options: { limit?: number; now?: Date; claimTimeoutMs?: number; claimToken?: string } = {},
+  options: { limit?: number; now?: Date; dueBefore?: Date; excludeIds?: string[]; claimTimeoutMs?: number; claimToken?: string } = {},
 ): Promise<Post[]> {
   const limit = options.limit ?? 1;
   const now = options.now ?? new Date();
+  const dueBefore = options.dueBefore ?? now;
   const expiresAt = new Date(now.getTime() + (options.claimTimeoutMs ?? DEFAULT_CLAIM_TIMEOUT_MS));
   const claimToken = options.claimToken ?? randomUUID();
 
@@ -42,8 +43,9 @@ export async function claimDuePosts(
       SELECT id
       FROM posts
       WHERE status = 'SCHEDULED'
-        AND scheduled_for <= ${now}
-        AND (next_attempt_at IS NULL OR next_attempt_at <= ${now})
+        AND scheduled_for <= ${dueBefore}
+        AND (next_attempt_at IS NULL OR next_attempt_at <= ${dueBefore})
+        ${options.excludeIds?.length ? Prisma.sql`AND id NOT IN (${Prisma.join(options.excludeIds)})` : Prisma.empty}
       ORDER BY scheduled_for ASC
       LIMIT ${limit}
       FOR UPDATE SKIP LOCKED

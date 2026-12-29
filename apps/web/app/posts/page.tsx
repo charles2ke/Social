@@ -39,6 +39,7 @@ const filters: { id: Filter; label: string }[] = [
 const refreshMs = 10_000;
 
 const labels = (platforms: string[]) => platforms.map((platform) => platformMeta(platform).label).join(", ");
+const hasPendingApproval = (post: StoredPost) => isEditable(post.status) && post.approval?.status === "pending";
 
 function timeline(post: StoredPost): string {
   if (post.status === "scheduled" && post.scheduledFor) {
@@ -111,11 +112,11 @@ export default function PostsPage() {
     for (const post of posts ?? []) {
       totals.all += 1;
       totals[post.status] += 1;
-      if (post.approval?.status === "pending") totals.pending += 1;
+      if (hasPendingApproval(post)) totals.pending += 1;
     }
     return totals;
   }, [posts]);
-  const visible = (posts ?? []).filter((post) => filter === "all" || (filter === "pending" ? post.approval?.status === "pending" : post.status === filter));
+  const visible = (posts ?? []).filter((post) => filter === "all" || (filter === "pending" ? hasPendingApproval(post) : post.status === filter));
 
   const replace = (updated: StoredPost) => setPosts((items) => items?.map((item) => (item.id === updated.id ? updated : item)));
 
@@ -156,7 +157,7 @@ export default function PostsPage() {
 
   const review = (post: StoredPost, decision: "approve" | "reject", note: string) => {
     const approval = post.approval;
-    if (approval?.status !== "pending") return;
+    if (!isEditable(post.status) || approval?.status !== "pending") return;
     void run(post, async () => {
       replace(
         await callApi<StoredPost>(`/posts/${encodeURIComponent(post.id)}/review`, {
@@ -265,13 +266,13 @@ export default function PostsPage() {
             const busy = pending === post.id;
             const targets = remainingPlatforms(post);
             const ready = !viewer.approvalRequired || post.approval?.status === "approved";
-            const reviewing = post.approval?.status === "pending";
+            const reviewing = hasPendingApproval(post);
             const planned = ready && post.status === "draft" && post.scheduledFor && new Date(post.scheduledFor) > new Date() ? post.scheduledFor : undefined;
             return (
               <article key={post.id} className="card space-y-3 p-5" aria-busy={busy}>
                 <header className="flex flex-wrap items-center gap-2">
                   <StatusBadge status={post.status} />
-                  <ApprovalBadge approval={post.approval} />
+                  <ApprovalBadge approval={post.approval?.status === "pending" && !reviewing ? undefined : post.approval} />
                   <span className="text-xs text-ink-muted">{timeline(post)}</span>
                   <div className="ml-auto flex flex-wrap gap-2">
                     {!canWrite ? null : isEditable(post.status) ? (

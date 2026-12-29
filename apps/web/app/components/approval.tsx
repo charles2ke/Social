@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { CheckIcon, XIcon } from "../icons";
 import { safeUrl } from "../media";
 import { platformMeta } from "../platforms";
-import { approvalMeta, callApi, errorMessage, formatDate, type Approval, type PostEvent, type StoredPost } from "../posts";
+import { approvalMeta, callApi, errorMessage, formatDate, isEditable, type Approval, type PostEvent, type StoredPost } from "../posts";
 
 export function ApprovalBadge({ approval }: { approval?: Approval }) {
   if (!approval) return null;
@@ -28,7 +28,7 @@ export function ApprovalPanel({ post, busy, canReview, onReview }: {
       </p>
     );
   }
-  if (approval?.status !== "pending") return null;
+  if (approval?.status !== "pending" || !isEditable(post.status)) return null;
   return (
     <section className="space-y-3 rounded-xl border border-edge bg-surface-muted p-3 text-sm" aria-label="Approval">
       <p className="text-ink-muted">

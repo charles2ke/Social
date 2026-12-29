@@ -6,7 +6,7 @@ import { createMemoryAccountRepository } from "../src/accounts.js";
 import { createMemoryAnalyticsRepository, createPrismaAnalyticsRepository } from "../src/analytics.js";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
-import { createMemoryMemberRepository, createPrismaMemberRepository } from "../src/members.js";
+import { createMemoryMemberRepository, createPrismaMemberRepository, type MemberRepository } from "../src/members.js";
 import { createMemoryPostRepository, createPrismaPostRepository } from "../src/posts.js";
 import { createPublisher } from "../src/publisher.js";
 import { testDatabaseUrl } from "../../../packages/db/test/setup.js";
@@ -24,6 +24,7 @@ afterAll(async () => {
 
 describe.each(["memory", "postgres"] as const)("team workflow on %s storage", (storage) => {
   let app: FastifyInstance;
+  let members: MemberRepository;
   const publish = vi.fn();
   const tomorrow = () => new Date(Date.now() + 86_400_000).toISOString();
 
@@ -33,15 +34,18 @@ describe.each(["memory", "postgres"] as const)("team workflow on %s storage", (s
     const accounts = createMemoryAccountRepository();
     const publisher = createPublisher(accounts, { mockMode: true });
     publish.mockReset().mockImplementation(publisher.publish);
+    members = storage === "memory"
+      ? createMemoryMemberRepository()
+      : await createPrismaMemberRepository({ prisma });
     app = await buildApp({
       config: loadConfig({ MOCK_MODE: "true", ADMIN_TOKEN: adminToken }),
       accounts,
       publisher: { ...publisher, publish },
       ...(storage === "memory"
-        ? { posts: createMemoryPostRepository(), members: createMemoryMemberRepository(), analytics: createMemoryAnalyticsRepository() }
+        ? { posts: createMemoryPostRepository(), members, analytics: createMemoryAnalyticsRepository() }
         : {
             posts: await createPrismaPostRepository({ prisma }),
-            members: await createPrismaMemberRepository({ prisma }),
+            members,
             analytics: await createPrismaAnalyticsRepository({ prisma }),
           }),
     });
@@ -68,17 +72,122 @@ describe.each(["memory", "postgres"] as const)("team workflow on %s storage", (s
     expect((await call(adminToken, "/publish", { text: "Hi", platforms: ["linkedin"] })).status).toBe(200);
   });
 
-  it("does not let a request held open by a removed member skip approval", async () => {
+  it.each([
+    ["publish", "/publish"],
+    ["schedule", "/schedule"],
+    ["edit", "/drafts/POST_ID"],
+  ] as const)("does not let a held %s request by a removed member skip approval", async (_name, routeTemplate) => {
     const editor = await join("Edie", "editor");
+    const post = (await call(editor.session, "/drafts", { text: "Unapproved", platforms: ["linkedin"] })).body;
+    const route = routeTemplate.replace("POST_ID", post.id);
     const body = new PassThrough();
-    const pending = app.inject({ method: "POST", url: "/publish", headers: { authorization: ["Bearer", editor.session].join(" "), "content-type": "application/json" }, payload: body });
+    const pending = app.inject({ method: "POST", url: route, headers: { authorization: ["Bearer", editor.session].join(" "), "content-type": "application/json" }, payload: body });
     // The request is authenticated from its headers while the body is still on its way.
-    body.write('{"text":"Unapproved",');
+    body.write(_name === "edit" ? '{"text":"Changed",' : '{"text":"Unapproved",');
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect((await call(adminToken, `/members/${editor.id}/remove`, {})).status).toBe(200);
     body.end('"platforms":["linkedin"]}');
     expect((await pending).statusCode).toBe(401);
     expect(publish).not.toHaveBeenCalled();
+  });
+
+  it("does not let a held review outlive the removal of its reviewer", async () => {
+    const editor = await join("Edie", "editor");
+    const reviewer = await join("Rae", "reviewer");
+    const post = (await call(editor.session, "/drafts", { text: "Review race", platforms: ["linkedin"] })).body;
+    const submitted = (await call(editor.session, `/posts/${post.id}/submit`, {})).body;
+    const body = new PassThrough();
+    const pending = app.inject({
+      method: "POST",
+      url: `/posts/${post.id}/review`,
+      headers: { authorization: ["Bearer", reviewer.session].join(" "), "content-type": "application/json" },
+      payload: body,
+    });
+    body.write(`{"decision":"approve","submissionId":"${submitted.approval.submissionId}",`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect((await call(adminToken, `/members/${reviewer.id}/remove`, {})).status).toBe(200);
+    body.end(`"submittedAt":"${submitted.approval.at}"}`);
+    expect((await pending).statusCode).toBe(401);
+  });
+
+  it("revalidates a memory reviewer after a removed-member barrier", async () => {
+    if (storage !== "memory") return;
+    const editor = await join("Edie", "editor");
+    const reviewer = await join("Rae", "reviewer");
+    const post = (await call(editor.session, "/drafts", { text: "Barrier review", platforms: ["linkedin"] })).body;
+    const submitted = (await call(editor.session, `/posts/${post.id}/submit`, {})).body;
+    const originalRemove = members.remove.bind(members);
+    let release = () => {};
+    let ready = () => {};
+    const held = new Promise<void>((resolve) => { ready = resolve; });
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    vi.spyOn(members, "remove").mockImplementation(async (id) => {
+      ready();
+      await hold;
+      return originalRemove(id);
+    });
+    const removing = call(adminToken, `/members/${reviewer.id}/remove`, {});
+    await held;
+    let reviewed = false;
+    const reviewing = call(reviewer.session, `/posts/${post.id}/review`, {
+      decision: "approve",
+      submissionId: submitted.approval.submissionId,
+      submittedAt: submitted.approval.at,
+    }).then((response) => { reviewed = true; return response; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(reviewed).toBe(false);
+    release();
+    expect((await removing).status).toBe(200);
+    expect((await reviewing).status).toBe(401);
+  });
+
+  it("revalidates a memory bulk editor after a removed-member barrier", async () => {
+    if (storage !== "memory") return;
+    const editor = await join("Edie", "editor");
+    const originalRemove = members.remove.bind(members);
+    let release = () => {};
+    let ready = () => {};
+    const held = new Promise<void>((resolve) => { ready = resolve; });
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    vi.spyOn(members, "remove").mockImplementation(async (id) => {
+      ready();
+      await hold;
+      return originalRemove(id);
+    });
+    const removing = call(adminToken, `/members/${editor.id}/remove`, {});
+    await held;
+    let imported = false;
+    const importing = call(editor.session, "/schedule/bulk", {
+      csv: `text,platforms,scheduled_for\nAfter,linkedin,${tomorrow()}`,
+    }).then((response) => { imported = true; return response; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(imported).toBe(false);
+    release();
+    expect((await removing).status).toBe(200);
+    expect((await importing).status).toBe(401);
+  });
+
+  it("allows memory member removal while an approved provider publish is held", async () => {
+    if (storage !== "memory") return;
+    const editor = await join("Edie", "editor");
+    await join("Rae", "reviewer");
+    const post = (await call(editor.session, "/drafts", { text: "Held publish", platforms: ["linkedin"] })).body;
+    const submitted = (await call(editor.session, `/posts/${post.id}/submit`, {})).body;
+    await approve(adminToken, submitted);
+    let releasePublish = () => {};
+    let publishStarted = () => {};
+    const started = new Promise<void>((resolve) => { publishStarted = resolve; });
+    const held = new Promise<void>((resolve) => { releasePublish = resolve; });
+    publish.mockImplementationOnce(async () => {
+      publishStarted();
+      await held;
+      return { platformPostId: "held-post", publishedAt: new Date(), url: "https://example.com/held" };
+    });
+    const publishing = call(editor.session, `/posts/${post.id}/publish`, {});
+    await started;
+    expect((await call(adminToken, `/members/${editor.id}/remove`, {})).status).toBe(200);
+    releasePublish();
+    expect((await publishing).status).toBe(200);
   });
 
   it("never treats a member session as the admin's while it expires", async () => {
@@ -352,6 +461,40 @@ describe.each(["memory", "postgres"] as const)("team workflow on %s storage", (s
     expect(row).toContain(`"'=HYPERLINK(1), ""x"""`);
     expect(row).toMatch(/,0,0,0,0$/);
   });
+});
+
+it("preserves direct publish publishedAt in the response", async () => {
+  const accounts = createMemoryAccountRepository();
+  const publisher = createPublisher(accounts, { mockMode: true });
+  const publishedAt = new Date("2026-12-29T09:22:10.000Z");
+  vi.spyOn(publisher, "publish").mockResolvedValue({
+    platformPostId: "direct-post",
+    publishedAt,
+    url: "https://example.com/direct-post",
+  });
+  const app = await buildApp({
+    config: loadConfig({ MOCK_MODE: "true" }),
+    accounts,
+    posts: createMemoryPostRepository(),
+    publisher,
+  });
+  try {
+    const response = await app.inject({
+      method: "POST",
+      url: "/publish",
+      payload: { text: "Direct", platforms: ["linkedin"] },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual([{
+      platform: "linkedin",
+      status: "published",
+      platformPostId: "direct-post",
+      publishedAt: publishedAt.toISOString(),
+      url: "https://example.com/direct-post",
+    }]);
+  } finally {
+    await app.close();
+  }
 });
 
 it("requires approval from a lone admin when REQUIRE_APPROVAL is set", async () => {

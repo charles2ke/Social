@@ -47,6 +47,31 @@ test("reschedules a queued post by dragging it, keeping its time of day", async 
   await snap(page, "calendar-month");
 });
 
+test("reschedules a post without replacing its current platforms with stale calendar data", async ({ page, api }) => {
+  const text = uniqueText("Time-only drag");
+  const queued = await post<Post & { platforms: string[] }>(api, "/schedule", {
+    text,
+    platforms: ["linkedin"],
+    scheduledFor: nextMonth(10).toISOString(),
+  });
+  await page.route(`${apiOrigin}/posts`, (route) => route.fulfill({ json: [queued] }));
+
+  await page.goto("/calendar");
+  await page.getByRole("button", { name: "Next month" }).click();
+  const chip = page.getByRole("region", { name: dayLabel(nextMonth(10)) }).getByRole("button", { name: text });
+  await expect(chip).toBeVisible();
+
+  await post(api, `/drafts/${queued.id}`, { platforms: ["facebook"] });
+  await chip.dragTo(page.getByRole("region", { name: dayLabel(nextMonth(17)) }));
+  await expect(page.getByRole("status").first()).toContainText("Rescheduled to");
+
+  expect(await (await api.get(`/posts/${queued.id}`)).json()).toMatchObject({
+    status: "scheduled",
+    platforms: ["facebook"],
+    scheduledFor: nextMonth(17).toISOString(),
+  });
+});
+
 test("keeps a draft dropped on today late in the evening on today", async ({ page, api }) => {
   const draft = await post<Post>(api, "/drafts", { text: uniqueText("Late draft"), platforms: ["linkedin"] });
   // Yesterday, so the browser's clock is never ahead of the signed-in session's expiry.
@@ -168,6 +193,29 @@ test.describe("with a team", () => {
     await card.getByRole("button", { name: "Approve" }).click();
     await expect(page.getByRole("status")).toContainText("Post approved.");
     expect(await (await api.get(`/posts/${queued.id}`)).json()).toMatchObject({ status: "scheduled", scheduledFor: queued.scheduledFor, approval: { status: "approved" } });
+  });
+
+  test("does not offer review actions for a cancelled post that still has pending approval metadata", async ({ page, api }) => {
+    const text = uniqueText("Cancelled pending review");
+    const draft = await post<Post>(api, "/drafts", { text, platforms: ["linkedin"], platformOverrides: { linkedin: { text: "Custom review text" } } });
+    await post(api, "/members", { name: "Rae", role: "reviewer" });
+    await post(api, `/posts/${draft.id}/submit`);
+    await post(api, `/posts/${draft.id}/cancel`);
+    expect(await (await api.get(`/posts/${draft.id}`)).json()).toMatchObject({
+      status: "cancelled",
+      approval: { status: "pending" },
+    });
+
+    await page.goto("/posts");
+    await page.getByRole("button", { name: /^Awaiting approval/ }).click();
+    await expect(page.getByRole("article")).toHaveCount(0);
+    await page.getByRole("button", { name: /^All/ }).click();
+    const card = page.getByRole("article").filter({ hasText: text });
+    await expect(card).toContainText("Cancelled");
+    await expect(card.getByText("Awaiting approval")).toHaveCount(0);
+    await expect(card.getByText("Custom text for LinkedIn")).toBeVisible();
+    await expect(card.getByRole("button", { name: "Approve" })).toHaveCount(0);
+    await expect(card.getByRole("button", { name: "Request changes" })).toHaveCount(0);
   });
 
   test("an editor submits, a reviewer asks for changes and then approves, and the editor schedules", async ({ page, api, browser }) => {

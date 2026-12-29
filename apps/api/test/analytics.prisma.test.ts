@@ -1,6 +1,6 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { createPrismaClient } from "@social/db";
-import { createPrismaAnalyticsRepository } from "../src/analytics.js";
+import { captureSnapshots, createPrismaAnalyticsRepository } from "../src/analytics.js";
 import { createPrismaPostRepository } from "../src/posts.js";
 import { testDatabaseUrl } from "../../../packages/db/test/setup.js";
 
@@ -25,6 +25,75 @@ describe("Postgres analytics repository", () => {
     const to = new Date(Date.now() + 60_000);
     expect(await analytics.attempted(from, to)).toEqual([{ postId, platform: "linkedin" }]);
     expect(await analytics.list({ from, to, includeBaseline: true })).toEqual([]);
+  });
+
+  it("serializes concurrent captures across repository instances", async () => {
+    const { id: postId } = await posts.create({ text: "capture race", platforms: ["linkedin"] });
+    const attempts = { analyticsAttempts: async () => [{ postId, platform: "linkedin" as const, externalPostId: "external-1", accountId: undefined, completedAt: new Date().toISOString() }] };
+    const firstAnalytics = await createPrismaAnalyticsRepository({ prisma });
+    const secondAnalytics = await createPrismaAnalyticsRepository({ prisma });
+    let markFetchStarted!: () => void;
+    let finishFetch!: (metrics: { likes: number }) => void;
+    const fetchStarted = new Promise<void>((resolve) => { markFetchStarted = resolve; });
+    const fetchMetrics = () => {
+      markFetchStarted();
+      return new Promise<{ likes: number }>((resolve) => { finishFetch = resolve; });
+    };
+    const capture = (analytics: typeof firstAnalytics, fetch = fetchMetrics) =>
+      captureSnapshots({ posts: attempts, analytics, fetchMetrics: fetch, minAgeMs: 60_000 });
+
+    const firstCapture = capture(firstAnalytics);
+    await fetchStarted;
+    expect(await capture(secondAnalytics, async () => ({ likes: 2 }))).toEqual({ captured: 0, skipped: 1, failed: [] });
+    finishFetch({ likes: 1 });
+    expect(await firstCapture).toEqual({ captured: 1, skipped: 0, failed: [] });
+    expect(await capture(secondAnalytics, async () => ({ likes: 2 }))).toEqual({ captured: 0, skipped: 1, failed: [] });
+    expect(await prisma.analyticsSnapshot.count({ where: { postId } })).toBe(1);
+  });
+
+  it("uses claim-time recency when a snapshot completes after another caller started", async () => {
+    const { id: postId } = await posts.create({ text: "stale capture start", platforms: ["linkedin"] });
+    const attempts = { analyticsAttempts: async () => [{ postId, platform: "linkedin" as const, externalPostId: "external-2", accountId: undefined, completedAt: new Date().toISOString() }] };
+    const analytics = await createPrismaAnalyticsRepository({ prisma });
+    const startedAt = new Date();
+    let markFetchStarted!: () => void;
+    let finishFetch!: (metrics: { likes: number }) => void;
+    const fetchStarted = new Promise<void>((resolve) => { markFetchStarted = resolve; });
+    const fetchMetrics = () => {
+      markFetchStarted();
+      return new Promise<{ likes: number }>((resolve) => { finishFetch = resolve; });
+    };
+
+    const firstCapture = captureSnapshots({ posts: attempts, analytics, fetchMetrics, minAgeMs: 60_000, now: startedAt });
+    await fetchStarted;
+    finishFetch({ likes: 1 });
+    expect(await firstCapture).toEqual({ captured: 1, skipped: 0, failed: [] });
+
+    const staleFetch = async () => ({ likes: 2 });
+    expect(await captureSnapshots({ posts: attempts, analytics, fetchMetrics: staleFetch, minAgeMs: 60_000, now: startedAt }))
+      .toEqual({ captured: 0, skipped: 1, failed: [] });
+    expect(await prisma.analyticsSnapshot.count({ where: { postId } })).toBe(1);
+  });
+
+  it("fences snapshot and failure writes from a claim that expired and was replaced", async () => {
+    const { id: postId } = await posts.create({ text: "fenced capture", platforms: ["linkedin"] });
+    const analytics = await createPrismaAnalyticsRepository({ prisma });
+    const target = { postId, platform: "linkedin" as const };
+    expect(await analytics.claim(target, { minAgeMs: 60_000, token: "old-claim", leaseMs: 60_000 })).toBe(true);
+
+    await prisma.analyticsCaptureClaim.updateMany({
+      where: { postId, platform: "LINKEDIN" },
+      data: { expiresAt: new Date(Date.now() - 1_000) },
+    });
+    expect(await analytics.claim(target, { minAgeMs: 60_000, token: "replacement-claim", leaseMs: 60_000 })).toBe(true);
+
+    expect(await analytics.addClaimed({
+      ...target,
+      externalPostId: "external-3",
+      metrics: { likes: 3 },
+    }, "old-claim", 60_000)).toBe(false);
+    expect(await analytics.addFailureClaimed(target, "old-claim", 60_000)).toBe(false);
+    expect(await prisma.analyticsSnapshot.count({ where: { postId } })).toBe(0);
   });
 
   it("adds only the latest earlier snapshot of each post and platform as the baseline", async () => {

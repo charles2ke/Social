@@ -207,10 +207,7 @@ export default function CalendarPage() {
     setBusy(true);
     setNotice(undefined);
     try {
-      const moved =
-        post.status === "scheduled"
-          ? await callApi<StoredPost>("/schedule", { body: { id: post.id, platforms: post.platforms, scheduledFor } })
-          : await callApi<StoredPost>(`/drafts/${encodeURIComponent(post.id)}`, { body: { scheduledFor } });
+      const moved = await callApi<StoredPost>(`/drafts/${encodeURIComponent(post.id)}`, { body: { scheduledFor } });
       setPosts((items) => items.map((item) => (item.id === moved.id ? moved : item)));
       setNotice({
         message: moved.status === "scheduled" ? `Rescheduled to ${formatDate(scheduledFor)}.` : `Planned for ${formatDate(scheduledFor)}. It stays a draft until you schedule it.`,

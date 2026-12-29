@@ -19,8 +19,9 @@ type AssetStatus = {
 const READY_STATUSES = new Set(["AVAILABLE"]);
 const FAILED_STATUSES = new Set(["FAILED", "PROCESSING_FAILED", "CLIENT_ERROR", "ERROR"]);
 const BLOCKED_ASSET_STATUSES = new Set(["BLOCKED", "ABANDONED"]);
-const ASYNC_STATUS_ATTEMPTS = 10;
-const ASYNC_STATUS_DELAY_MS = 500;
+const ASYNC_STATUS_ATTEMPTS = 30;
+const ASYNC_STATUS_DELAY_MS = 10_000;
+const MAX_SINGLE_VIDEO_UPLOAD_BYTES = 200_000_000 - 1;
 
 const uploadableType: Record<MediaKind, RegExp> = {
   image: /^(image\/|application\/octet-stream|binary\/octet-stream)/i,
@@ -38,7 +39,8 @@ async function downloadAll(ctx: AdapterContext, media: MediaAttachment[]): Promi
   let remaining = maxDownloadBytes(ctx.env);
   const files: DownloadedMedia[] = [];
   for (const { url, kind } of media) {
-    const file = await ctx.download(url, { maxBytes: remaining });
+    const maxBytes = kind === "video" ? Math.min(remaining, MAX_SINGLE_VIDEO_UPLOAD_BYTES) : remaining;
+    const file = await ctx.download(url, { maxBytes });
     if (file.contentType && !uploadableType[kind].test(file.contentType)) {
       throw new Error(`The media to upload is not ${kind === "image" ? "an image" : "a video"} (content-type ${file.contentType.slice(0, 100)})`);
     }

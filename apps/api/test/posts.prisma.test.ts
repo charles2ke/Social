@@ -104,6 +104,82 @@ describe("Postgres post repository", () => {
     await prisma.member.deleteMany();
   });
 
+  it("revalidates approval when a member is inserted while scheduling", async () => {
+    const post = await posts.create({ text: "Race", platforms: ["linkedin"] });
+    let release = () => {};
+    let ready = () => {};
+    const locked = new Promise<void>((resolve) => { ready = resolve; });
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const membership = prisma.$transaction(async (tx) => {
+      await tx.member.create({ data: { name: "Race reviewer", role: "REVIEWER", tokenHash: "race-test" } });
+      ready();
+      await hold;
+    });
+    await locked;
+    const scheduling = posts.schedule(post.id, new Date(Date.now() + 60_000)).then(() => undefined, (error: unknown) => error);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    } finally {
+      release();
+      await membership;
+      await prisma.member.deleteMany();
+    }
+    expect(await scheduling).toBeInstanceOf(Error);
+    expect((await posts.get(post.id))?.status).toBe("draft");
+  });
+
+  it("direct publish waits for and observes a concurrent member insertion", async () => {
+    let release = () => {};
+    let ready = () => {};
+    const locked = new Promise<void>((resolve) => { ready = resolve; });
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const inserting = prisma.$transaction(async (tx) => {
+      await tx.member.create({ data: { name: "Direct reviewer", role: "REVIEWER", tokenHash: "direct-reviewer" } });
+      ready();
+      await hold;
+    });
+    await locked;
+    const publishing = posts.publishDirect(
+      { text: "Direct", media: [], platforms: ["linkedin"] },
+      { publish: vi.fn(published) },
+      { actor: "Admin", actorId: "admin", role: "admin", requireApproval: false },
+    ).then(() => undefined, (error: unknown) => error);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    release();
+    await inserting;
+    expect(await publishing).toBeInstanceOf(Error);
+    await prisma.member.deleteMany();
+  });
+
+  it("revalidates a removed reviewer before review commits", async () => {
+    const member = await prisma.member.create({ data: { name: "Removed reviewer", role: "REVIEWER", tokenHash: "removed-reviewer" } });
+    const post = await posts.create({ text: "Review me", platforms: ["linkedin"] });
+    const submitted = await posts.submit(post.id, { actor: "Removed reviewer", actorId: member.id, role: "reviewer", requireApproval: true });
+    expect(submitted?.ok).toBe(true);
+    const approval = submitted?.post.approval;
+    if (!approval) throw new Error("submission missing");
+
+    let release = () => {};
+    let ready = () => {};
+    const locked = new Promise<void>((resolve) => { ready = resolve; });
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const removing = prisma.$transaction(async (tx) => {
+      await tx.member.delete({ where: { id: member.id } });
+      ready();
+      await hold;
+    });
+    await locked;
+    const reviewing = posts.review(post.id, {
+      approve: true,
+      submissionId: approval.submissionId,
+      submittedAt: new Date(approval.at),
+    }, { actor: "Removed reviewer", actorId: member.id, role: "reviewer", requireApproval: true }).then(() => undefined, (error: unknown) => error);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    release();
+    await removing;
+    expect(await reviewing).toMatchObject({ name: "ActorRevalidationError" });
+  });
+
   it.each(["update", "schedule", "publish-platforms", "publish-override"] as const)(
     "validates the committed state after waiting for a concurrent %s edit",
     async (operation) => {

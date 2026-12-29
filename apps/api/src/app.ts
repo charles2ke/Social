@@ -25,7 +25,7 @@ import type { ApiConfig } from "./config.js";
 import { createMemoryMemberRepository, memberRoles, type MemberRepository, type MemberRole } from "./members.js";
 import { createOAuthStates } from "./oauth-state.js";
 import { hasOverrides, parsePlatformOverrides } from "./overrides.js";
-import { ApprovalRequiredError, isEditable, PostValidationError, type ActionContext, type PostChanges, type PostPublisher, type PostRepository, type PostStatus } from "./posts.js";
+import { ActorRevalidationError, ApprovalRequiredError, isEditable, PostValidationError, type ActionContext, type PostChanges, type PostPublisher, type PostRepository, type PostStatus } from "./posts.js";
 import type { Publisher } from "./publisher.js";
 
 declare module "fastify" {
@@ -144,6 +144,7 @@ function snapshotFilter(query: Record<string, unknown>, now = Date.now()): Snaps
 function knownErrorStatus(error: unknown): number | undefined {
   if (error instanceof MediaValidationError || error instanceof TextValidationError || error instanceof ConfigurationError || error instanceof PostValidationError) return 400;
   if (error instanceof ApprovalRequiredError) return 403;
+  if (error instanceof ActorRevalidationError) return error.status;
   if (error instanceof UnsupportedOperation) return 501;
   if (error instanceof PlatformApiError) return 502;
   return undefined;
@@ -186,11 +187,29 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   /** A team always works with approvals, its last member included; a lone admin only when REQUIRE_APPROVAL is set. */
   const approvalRequired = async (request: FastifyRequest) =>
     config.requireApproval || (request.principal ?? admin).role !== "admin" || (await members.list()).length > 0;
-  const contextOf = async (request: FastifyRequest): Promise<ActionContext> => ({
-    actor: (request.principal ?? admin).name,
-    actorId: request.principal?.id ?? "admin",
-    requireApproval: await approvalRequired(request),
-  });
+  const contextOf = async (request: FastifyRequest): Promise<ActionContext> => {
+    const principal = request.principal ?? admin;
+    if (principal.role !== "admin") {
+      if (!principal.id) throw new ActorRevalidationError(401, "Unauthorized");
+      const member = await members.get(principal.id);
+      if (!member) throw new ActorRevalidationError(401, "Unauthorized");
+      if (member.role !== principal.role) {
+        throw new ActorRevalidationError(403, `Your role (${principal.role}) does not allow this`);
+      }
+      return {
+        actor: member.name,
+        actorId: member.id,
+        role: member.role,
+        requireApproval: await approvalRequired(request),
+      };
+    }
+    return {
+      actor: principal.name,
+      actorId: principal.id ?? "admin",
+      role: "admin",
+      requireApproval: await approvalRequired(request),
+    };
+  };
   // Memory repositories have no database transaction. Serialize their policy
   // read and bulk creation with membership writes in this API instance too.
   let membershipPolicy = Promise.resolve();
@@ -257,7 +276,14 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   /** A body can arrive long after its headers were authenticated, so a member removed in the meantime is refused here. */
   app.addHook("preHandler", async (request: FastifyRequest, reply: FastifyReply) => {
     if (!request.principal || request.principal.role === "admin") return;
-    if (!(await authenticate(request))) return reply.code(401).send({ error: "Unauthorized" });
+    const principal = await authenticate(request);
+    if (!principal) return reply.code(401).send({ error: "Unauthorized" });
+    request.principal = principal;
+    const route = request.routeOptions.config;
+    const roles = route?.roles ?? (request.method === "GET" || request.method === "HEAD" ? memberRoles : (["editor"] as const));
+    if (!(roles as readonly MemberRole[]).includes(principal.role as MemberRole)) {
+      return reply.code(403).send({ error: `Your role (${principal.role}) does not allow this` });
+    }
   });
 
   // Every route replies with JSON (or a CSV download) only: nosniff and the CSP keep a browser from rendering echoed draft text as HTML.
@@ -366,11 +392,13 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
 
   app.get("/drafts", async () => posts.list("draft"));
   app.post("/drafts", async (request, reply) => {
-    const body = asBody(request.body);
-    if (typeof body.text !== "string") return reply.code(400).send({ error: "text is required" });
-    const changes = resolveChanges(body, { allowNoPlatforms: true });
-    if (changes instanceof Error) return reply.code(400).send({ error: changes.message });
-    return reply.code(201).send(await posts.create({ ...changes, text: body.text, media: changes.media ?? [] }, await contextOf(request)));
+    return withMembershipPolicy(async () => {
+      const body = asBody(request.body);
+      if (typeof body.text !== "string") return reply.code(400).send({ error: "text is required" });
+      const changes = resolveChanges(body, { allowNoPlatforms: true });
+      if (changes instanceof Error) return reply.code(400).send({ error: changes.message });
+      return reply.code(201).send(await posts.create({ ...changes, text: body.text, media: changes.media ?? [] }, await contextOf(request)));
+    });
   });
   /**
    * Updates a draft, scheduled or failed post in place; it keeps its status
@@ -387,10 +415,12 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       changes.scheduledFor = new Date(typeof body.scheduledFor === "string" ? body.scheduledFor : "");
       if (Number.isNaN(changes.scheduledFor.getTime())) return reply.code(400).send({ error: "scheduledFor must be an ISO 8601 date-time" });
     }
-    const draft = await posts.update(request.params.id, changes, await contextOf(request));
-    if (!draft) return reply.code(404).send({ error: "Draft not found" });
-    if (!isEditable(draft.status)) return reply.code(409).send({ error: `Post is already ${draft.status}`, post: draft });
-    return draft;
+    return withMembershipPolicy(async () => {
+      const draft = await posts.update(request.params.id, changes, await contextOf(request));
+      if (!draft) return reply.code(404).send({ error: "Draft not found" });
+      if (!isEditable(draft.status)) return reply.code(409).send({ error: `Post is already ${draft.status}`, post: draft });
+      return draft;
+    });
   });
 
   /** Queues a post for the scheduler worker to publish at `scheduledFor`. */
@@ -412,15 +442,16 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       // The content changes and the status transition are applied together, and
       // only from a status that may be queued — a published, cancelled or
       // already claimed post is reported as a conflict instead.
-      const scheduled = await posts.schedule(id, when, changes, await contextOf(request));
+      const scheduled = await withMembershipPolicy(async () => posts.schedule(id, when, changes, await contextOf(request)));
       if (!scheduled) return reply.code(404).send({ error: "Post not found" });
       if (scheduled.status !== "scheduled") return reply.code(409).send({ error: `Post is already ${scheduled.status}`, post: scheduled });
       return reply.code(201).send(scheduled);
     }
     if (typeof body.text !== "string") return reply.code(400).send({ error: "text is required" });
-    const textError = textLimitError(targets, body.text, changes.platformOverrides);
+    const text = body.text;
+    const textError = textLimitError(targets, text, changes.platformOverrides);
     if (textError) return reply.code(400).send({ error: textError });
-    return reply.code(201).send(await posts.create({ ...changes, text: body.text, media: changes.media ?? [], platforms: targets, scheduledFor: when }, await contextOf(request)));
+    return reply.code(201).send(await withMembershipPolicy(async () => posts.create({ ...changes, text, media: changes.media ?? [], platforms: targets, scheduledFor: when }, await contextOf(request))));
   });
   /**
    * Schedules a CSV file of posts, all or nothing: any invalid row fails the
@@ -464,7 +495,10 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (!isPostId(request.params.id)) return reply.code(400).send({ error: "Invalid post id" });
     const changes = resolveChanges(asBody(request.body), { allowNoPlatforms: false });
     if (changes instanceof Error) return reply.code(400).send({ error: changes.message });
-    const published = await posts.publishNow(request.params.id, postPublisher, changes, await contextOf(request));
+    const { operation } = await withMembershipPolicy(async () => ({
+      operation: posts.publishNow(request.params.id, postPublisher, changes, await contextOf(request)),
+    }));
+    const published = await operation;
     if (!published) return reply.code(404).send({ error: "Post not found" });
     if (!published.claimed) return reply.code(409).send({ error: `Post is already ${published.post.status}`, post: published.post });
     return { post: published.post, results: published.results };
@@ -472,7 +506,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   /** Cancelling is a no-op once the worker has claimed the post — its platform calls are already in flight. */
   app.post<{ Params: { id: string } }>("/posts/:id/cancel", async (request, reply) => {
     if (!isPostId(request.params.id)) return reply.code(400).send({ error: "Invalid post id" });
-    const post = await posts.cancel(request.params.id, await contextOf(request));
+    const post = await withMembershipPolicy(async () => posts.cancel(request.params.id, await contextOf(request)));
     if (!post) return reply.code(404).send({ error: "Post not found" });
     if (post.status !== "cancelled") return reply.code(409).send({ error: `Post is already ${post.status}`, post });
     return post;
@@ -481,7 +515,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   /** Submits a draft or failed post's content for approval. */
   app.post<{ Params: { id: string } }>("/posts/:id/submit", async (request, reply) => {
     if (!isPostId(request.params.id)) return reply.code(400).send({ error: "Invalid post id" });
-    const result = await posts.submit(request.params.id, await contextOf(request));
+    const result = await withMembershipPolicy(async () => posts.submit(request.params.id, await contextOf(request)));
     if (!result) return reply.code(404).send({ error: "Post not found" });
     if (!result.ok) {
       const { approval, status } = result.post;
@@ -499,7 +533,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (Number.isNaN(submitted.getTime())) return reply.code(400).send({ error: "submittedAt must be the approval.at of the submission you reviewed" });
     if (note !== undefined && (typeof note !== "string" || note.length > 1000)) return reply.code(400).send({ error: "note must be a string of at most 1000 characters" });
     const trimmed = note?.trim();
-    const result = await posts.review(request.params.id, { approve: decision === "approve", submissionId, submittedAt: submitted, ...(trimmed ? { note: trimmed } : {}) }, await contextOf(request));
+    const result = await withMembershipPolicy(async () => posts.review(request.params.id, { approve: decision === "approve", submissionId, submittedAt: submitted, ...(trimmed ? { note: trimmed } : {}) }, await contextOf(request)));
     if (!result) return reply.code(404).send({ error: "Post not found" });
     if (!result.ok) return reply.code(409).send({ error: "This submission is no longer awaiting approval — reload to see the current content", post: result.post });
     return result.post;
@@ -580,28 +614,24 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (platformError) return reply.code(400).send({ error: platformError });
     const platforms = body.platforms as PlatformId[];
     if (typeof body.text !== "string") return reply.code(400).send({ error: "text is required" });
+    const text = body.text;
     const changes = resolveChanges(body, { allowNoPlatforms: false });
     if (changes instanceof Error) return reply.code(400).send({ error: changes.message });
-    const textError = textLimitError(platforms, body.text, changes.platformOverrides);
+    const textError = textLimitError(platforms, text, changes.platformOverrides);
     if (textError) return reply.code(400).send({ error: textError });
-    // Nothing is stored here, so there is no content anyone could have approved.
-    if (await approvalRequired(request)) throw new ApprovalRequiredError();
-    const draft: PostDraft = {
-      text: body.text,
-      media: changes.media ?? [],
-      ...(hasOverrides(changes.platformOverrides) ? { perPlatformOverrides: changes.platformOverrides } : {}),
-    };
-
-    return Promise.all(
-      platforms.map(async (platform) => {
-        try {
-          const result = await publisher.publish(platform, draft);
-          return { platform, status: "published" as const, ...result };
-        } catch (error) {
-          return { platform, status: "failed" as const, error: redactSecrets(error instanceof Error ? error.message : "Publishing failed") };
-        }
-      }),
-    );
+    const { operation } = await withMembershipPolicy(async () => {
+      // Nothing is stored here, so there is no content anyone could have approved.
+      if (await approvalRequired(request)) throw new ApprovalRequiredError();
+      const draft: PostDraft = {
+        text,
+        media: changes.media ?? [],
+        ...(hasOverrides(changes.platformOverrides) ? { perPlatformOverrides: changes.platformOverrides } : {}),
+      };
+      return {
+        operation: posts.publishDirect({ ...draft, platforms }, { publish: publisher.publish }, await contextOf(request)),
+      };
+    });
+    return operation;
   });
 
   /** Media compatibility for a draft, per platform — lets clients warn before publishing. */
