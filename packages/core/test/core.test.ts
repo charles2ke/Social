@@ -52,6 +52,13 @@ describe("media", () => {
     process.env.MOCK_MODE = "true";
     await expect(adapters.linkedin.publish({ accessToken: "mock" }, { text: "Hi", mediaUrls: Array.from({ length: 10 }, (_, index) => `https://cdn.example/${index}.png`) })).rejects.toThrow(/at most 9/);
     await expect(adapters.linkedin.publish({ accessToken: "mock" }, { text: "Hi", mediaUrls: ["https://cdn.example/a.png", "https://cdn.example/b.mp4"] })).rejects.toThrow(/cannot mix/);
+    for (const platform of ["facebook", "linkedin"] as const) {
+      const mock = createAdapters({ env: { MOCK_MODE: "true" } })[platform];
+      const publish = (...mediaUrls: string[]) => mock.publish({ accessToken: "mock" }, { text: "Hi", mediaUrls });
+      await expect(publish("https://cdn.example/a.mp4", "https://cdn.example/b.mp4")).rejects.toThrow(/at most 1 video/);
+      await expect(publish("https://cdn.example/a.mp4")).resolves.toMatchObject({ platformPostId: expect.any(String) });
+      await expect(publish("https://cdn.example/a.png", "https://cdn.example/b.png")).resolves.toMatchObject({ platformPostId: expect.any(String) });
+    }
   });
   it("requires a video for YouTube", async () => {
     process.env.MOCK_MODE = "true";

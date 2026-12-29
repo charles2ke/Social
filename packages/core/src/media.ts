@@ -67,6 +67,8 @@ export function validateMedia(platform: PlatformId, capabilities: { image: boole
     if (!isMediaKind(attachment.kind) || !capabilities[attachment.kind]) throw new MediaValidationError(`${platform} does not support ${attachment.kind} attachments`, platform);
   }
   if (media.length > constraints.maxAttachments) throw new MediaValidationError(`${platform} accepts at most ${constraints.maxAttachments} attachment(s), received ${media.length}`, platform);
+  const videos = media.filter((attachment) => attachment.kind === "video").length;
+  if (constraints.maxVideos !== undefined && videos > constraints.maxVideos) throw new MediaValidationError(`${platform} accepts at most ${constraints.maxVideos} video(s), received ${videos}`, platform);
   if (!constraints.allowsMixedKinds && new Set(media.map((attachment) => attachment.kind)).size > 1) throw new MediaValidationError(`${platform} cannot mix images and videos in one post`, platform);
   if ((constraints.requiresMedia || constraints.requiresKind) && !media.length) throw new MediaValidationError(`${platform} requires at least one image or video attachment`, platform);
   if (constraints.requiresKind && !media.some((attachment) => attachment.kind === constraints.requiresKind)) throw new MediaValidationError(`${platform} requires a ${constraints.requiresKind} attachment`, platform);

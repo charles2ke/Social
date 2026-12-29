@@ -1,13 +1,78 @@
-import { requireExternalId, type PlatformSpec } from "./base.js";
+import type { DownloadedMedia } from "../download.js";
+import { PlatformApiError } from "../http.js";
+import type { MediaAttachment, MediaKind } from "../types.js";
+import { maxDownloadBytes, requireExternalId, type AdapterContext, type PlatformSpec } from "./base.js";
 
 const API = "https://api.linkedin.com";
+
+const UPLOAD_MECHANISM = "com.linkedin.digitalmedia.uploading.MediaUploadHttpRequest";
+type RegisteredUpload = {
+  value?: { asset?: string; uploadMechanism?: { [UPLOAD_MECHANISM]?: { uploadUrl?: string; headers?: Record<string, string> } } };
+};
+
+const uploadableType: Record<MediaKind, RegExp> = {
+  image: /^(image\/|application\/octet-stream|binary\/octet-stream)/i,
+  video: /^(video\/|application\/octet-stream|binary\/octet-stream)/i,
+};
+
+/** The upload request carries the member's token, so it only ever goes to LinkedIn itself. */
+function assertLinkedInUrl(value: string): void {
+  const url = URL.canParse(value) ? new URL(value) : undefined;
+  if (url?.protocol !== "https:" || !url.hostname.endsWith(".linkedin.com")) throw new Error("LinkedIn returned an unexpected upload URL");
+}
+
+/** Downloads every asset before anything is registered, sharing one size budget because they are all held in memory. */
+async function downloadAll(ctx: AdapterContext, media: MediaAttachment[]): Promise<DownloadedMedia[]> {
+  let remaining = maxDownloadBytes(ctx.env);
+  const files: DownloadedMedia[] = [];
+  for (const { url, kind } of media) {
+    const file = await ctx.download(url, { maxBytes: remaining });
+    if (file.contentType && !uploadableType[kind].test(file.contentType)) {
+      throw new Error(`The media to upload is not ${kind === "image" ? "an image" : "a video"} (content-type ${file.contentType.slice(0, 100)})`);
+    }
+    remaining -= file.bytes.byteLength;
+    files.push(file);
+  }
+  return files;
+}
+
+/** Registers an upload, sends the bytes and returns the asset URN to share. */
+async function uploadAsset(ctx: AdapterContext, owner: string, kind: MediaKind, file: DownloadedMedia): Promise<string> {
+  const registered = await ctx.request<RegisteredUpload>(`${API}/v2/assets?action=registerUpload`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Restli-Protocol-Version": "2.0.0" },
+    body: JSON.stringify({
+      registerUploadRequest: {
+        recipes: [`urn:li:digitalmediaRecipe:feedshare-${kind}`],
+        owner,
+        serviceRelationships: [{ relationshipType: "OWNER", identifier: "urn:li:userGeneratedContent" }],
+      },
+    }),
+  });
+  const asset = registered.value?.asset;
+  const upload = registered.value?.uploadMechanism?.[UPLOAD_MECHANISM];
+  if (!asset || !upload?.uploadUrl) throw new Error("LinkedIn did not return an upload URL");
+  assertLinkedInUrl(upload.uploadUrl);
+  const response = await ctx.fetch(upload.uploadUrl, {
+    method: "PUT",
+    redirect: "error",
+    headers: {
+      "Content-Type": file.contentType ?? "application/octet-stream",
+      ...upload.headers,
+      Authorization: ["Bearer", ctx.token.accessToken].join(" "),
+    },
+    body: file.bytes,
+  });
+  if (!response.ok) throw new PlatformApiError("linkedin", response.status, await response.text());
+  return asset;
+}
 
 /** LinkedIn member posting via UGC Posts; analytics is limited to social actions. */
 export const linkedinSpec: PlatformSpec = {
   id: "linkedin",
   capabilities: { text: true, image: true, video: true, schedule: true, analytics: true },
   // LinkedIn posts carry up to 9 images or a single video, never both.
-  mediaConstraints: { maxAttachments: 9, allowsMixedKinds: false },
+  mediaConstraints: { maxAttachments: 9, maxVideos: 1, allowsMixedKinds: false },
   textConstraints: { maxLength: 3000 },
   oauth: {
     authorizeUrl: "https://www.linkedin.com/oauth/v2/authorization",
@@ -22,9 +87,13 @@ export const linkedinSpec: PlatformSpec = {
     return { id: me.sub, name: me.name ?? me.sub, avatarUrl: me.picture };
   },
   async publish(ctx, post) {
-    // Sharing an asset needs the two-step registerUpload flow, which is not implemented, so fail loudly rather than dropping it.
-    if (post.media.length) throw new Error("LinkedIn image and video upload is not implemented yet — publish text only");
     const author = `urn:li:person:${requireExternalId(ctx)}`;
+    const files = await downloadAll(ctx, post.media);
+    const assets: Record<string, unknown>[] = [];
+    for (const [index, { kind, altText }] of post.media.entries()) {
+      const media = await uploadAsset(ctx, author, kind, files[index]!);
+      assets.push({ status: "READY", media, ...(altText ? { description: { text: altText } } : {}) });
+    }
     const created = await ctx.request<{ id: string }>(`${API}/v2/ugcPosts`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Restli-Protocol-Version": "2.0.0" },
@@ -34,7 +103,8 @@ export const linkedinSpec: PlatformSpec = {
         specificContent: {
           "com.linkedin.ugc.ShareContent": {
             shareCommentary: { text: post.text },
-            shareMediaCategory: "NONE",
+            shareMediaCategory: post.media[0]?.kind.toUpperCase() ?? "NONE",
+            ...(assets.length ? { media: assets } : {}),
           },
         },
         visibility: { "com.linkedin.ugc.MemberNetworkVisibility": "PUBLIC" },

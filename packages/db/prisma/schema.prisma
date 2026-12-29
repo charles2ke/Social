@@ -41,19 +41,31 @@ enum PublishStatus {
   FAILED
 }
 
+enum ApprovalStatus {
+  NONE
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum MemberRole {
+  EDITOR
+  REVIEWER
+}
+
 /// A connected social account. OAuth tokens are stored app-layer-encrypted
 /// (AES-256-GCM) in OAuthToken; this table only stores identifying info.
 model Account {
-  id          String     @id @default(cuid())
+  id          String   @id @default(cuid())
   platform    Platform
-  displayName String     @map("display_name")
-  externalId  String     @map("external_id")
-  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz
-  updatedAt   DateTime   @updatedAt @map("updated_at") @db.Timestamptz
+  displayName String   @map("display_name")
+  externalId  String   @map("external_id")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz
 
-  token       OAuthToken?
-  attempts    PlatformPublishAttempt[]
-  analytics   AnalyticsSnapshot[]
+  token     OAuthToken?
+  attempts  PlatformPublishAttempt[]
+  analytics AnalyticsSnapshot[]
 
   @@unique([platform, externalId])
   @@map("accounts")
@@ -103,11 +115,47 @@ model Post {
   createdAt         DateTime   @default(now()) @map("created_at") @db.Timestamptz
   updatedAt         DateTime   @updatedAt @map("updated_at") @db.Timestamptz
 
-  attempts          PlatformPublishAttempt[]
+  /// Review state of the current content: any content change resets it to NONE.
+  approvalStatus ApprovalStatus @default(NONE) @map("approval_status")
+  approvalBy     String?        @map("approval_by")
+  approvalAt     DateTime?      @map("approval_at") @db.Timestamptz(3)
+  approvalNote   String?        @map("approval_note")
+
+  attempts  PlatformPublishAttempt[]
+  events    PostEvent[]
+  analytics AnalyticsSnapshot[]
 
   @@index([status, scheduledFor])
   @@index([status, claimExpiresAt])
   @@map("posts")
+}
+
+/// Audit trail: who did what to a post. Written in the same transaction as the
+/// change it records, and never updated. `actor` is a name rather than a
+/// foreign key so the trail outlives a removed member.
+model PostEvent {
+  id        String   @id @default(cuid())
+  postId    String   @map("post_id")
+  post      Post     @relation(fields: [postId], references: [id], onDelete: Cascade)
+  actor     String
+  action    String
+  detail    String?
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([postId, createdAt])
+  @@map("post_events")
+}
+
+/// A dashboard user other than the admin. Only the SHA-256 of the member's
+/// random access token is stored.
+model Member {
+  id        String     @id @default(cuid())
+  name      String     @unique
+  role      MemberRole
+  tokenHash String     @unique @map("token_hash")
+  createdAt DateTime   @default(now()) @map("created_at") @db.Timestamptz
+
+  @@map("members")
 }
 
 /// One publish attempt of a Post to a specific Account/platform.
@@ -131,15 +179,21 @@ model PlatformPublishAttempt {
   @@map("platform_publish_attempts")
 }
 
-/// Cached analytics payloads polled per platform/account.
+/// Analytics of one published post on one platform at one moment.
 model AnalyticsSnapshot {
-  id         String   @id @default(cuid())
-  accountId  String   @map("account_id")
-  account    Account  @relation(fields: [accountId], references: [id], onDelete: Cascade)
-  platform   Platform
-  metrics    Json     @db.JsonB
-  capturedAt DateTime @default(now()) @map("captured_at") @db.Timestamptz
+  id             String   @id @default(cuid())
+  /// Null when the post was published without a stored account (mock mode).
+  accountId      String?  @map("account_id")
+  postId         String?  @map("post_id")
+  post           Post?    @relation(fields: [postId], references: [id], onDelete: Cascade)
+  externalPostId String?  @map("external_post_id")
+  account        Account? @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  platform       Platform
+  metrics        Json     @db.JsonB
+  capturedAt     DateTime @default(now()) @map("captured_at") @db.Timestamptz
 
   @@index([accountId, capturedAt])
+  @@index([capturedAt])
+  @@index([postId, platform, capturedAt])
   @@map("analytics_snapshots")
 }

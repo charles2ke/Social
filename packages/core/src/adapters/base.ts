@@ -67,6 +67,14 @@ export function requireEnv(ctx: AdapterContext, name: string): string {
   return value;
 }
 
+/** Default cap on media downloaded for upload; `MEDIA_MAX_DOWNLOAD_BYTES` overrides it. */
+const DEFAULT_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
+
+export function maxDownloadBytes(env: Env): number {
+  const configured = Number.parseInt(env.MEDIA_MAX_DOWNLOAD_BYTES ?? "", 10);
+  return configured > 0 ? configured : DEFAULT_MAX_DOWNLOAD_BYTES;
+}
+
 const mockMode = (env: Env) => env.MOCK_MODE === "true";
 
 export class ApiAdapter implements PlatformAdapter {

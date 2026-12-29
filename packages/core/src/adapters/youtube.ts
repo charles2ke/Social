@@ -1,11 +1,9 @@
 import { PlatformApiError } from "../http.js";
-import type { PlatformSpec } from "./base.js";
+import { maxDownloadBytes, type PlatformSpec } from "./base.js";
 
 const API = "https://www.googleapis.com/youtube/v3";
 const UPLOAD = "https://www.googleapis.com/upload/youtube/v3/videos";
 
-/** Default cap on a video downloaded for upload; `MEDIA_MAX_DOWNLOAD_BYTES` overrides it. */
-const DEFAULT_MAX_VIDEO_BYTES = 256 * 1024 * 1024;
 const uploadableType = /^(video\/|application\/octet-stream|binary\/octet-stream)/i;
 
 /**
@@ -40,8 +38,7 @@ export const youtubeSpec: PlatformSpec = {
   async publish(ctx, post) {
     const source = post.media[0]?.url;
     if (!source) throw new Error("YouTube requires a video URL to upload");
-    const maxBytes = Number.parseInt(ctx.env.MEDIA_MAX_DOWNLOAD_BYTES ?? "", 10);
-    const file = await ctx.download(source, { maxBytes: maxBytes > 0 ? maxBytes : DEFAULT_MAX_VIDEO_BYTES });
+    const file = await ctx.download(source, { maxBytes: maxDownloadBytes(ctx.env) });
     if (file.contentType && !uploadableType.test(file.contentType)) {
       throw new Error(`The media to upload is not a video (content-type ${file.contentType.slice(0, 100)})`);
     }

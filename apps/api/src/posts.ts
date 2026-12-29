@@ -7,6 +7,23 @@ import { stringEnv } from "./env.js";
 
 export type PostStatus = "draft" | "scheduled" | "publishing" | "published" | "failed" | "cancelled";
 
+export type ApprovalStatus = "pending" | "approved" | "rejected";
+export type Approval = {
+  status: ApprovalStatus;
+  /** Who submitted the content (pending) or decided on it. */
+  by: string;
+  /** Identifies the submission: a decision must name the `at` it was made on. */
+  at: string;
+  note?: string;
+};
+
+export type PostEventAction = "created" | "edited" | "submitted" | "approved" | "rejected" | "scheduled" | "publish_requested" | "cancelled";
+/** One entry of a post's audit trail. */
+export type PostEvent = { actor: string; action: PostEventAction; detail?: string; createdAt: string };
+
+/** Who is making a change, and whether content must be approved before it is queued or published. */
+export type ActionContext = { actor: string; requireApproval: boolean };
+
 export type StoredPost = {
   id: string;
   text: string;
@@ -19,6 +36,8 @@ export type StoredPost = {
   nextAttemptAt?: string;
   createdAt: string;
   lastError?: string;
+  /** Absent until the current content is submitted for approval; any content change clears it. */
+  approval?: Approval;
   attempts?: { platform: PlatformId; status: string; externalPostId?: string; error?: string }[];
 };
 
@@ -43,21 +62,40 @@ export type PublishNowResult =
   /** The post's status did not allow publishing; it is returned unchanged. */
   | { claimed: false; post: StoredPost };
 
+export type ReviewResult =
+  | { ok: true; post: StoredPost }
+  /** The post was not in a state that allows the decision; it is returned unchanged. */
+  | { ok: false; post: StoredPost };
+
+/**
+ * Every method that changes a post takes an optional context: the audit trail
+ * names its actor, and with `requireApproval` a post whose content is not
+ * approved is refused (`ApprovalRequiredError`) instead of queued or published.
+ */
 export interface PostRepository {
   /** Newest first. */
   list(status?: PostStatus): Promise<StoredPost[]>;
   get(id: string): Promise<StoredPost | undefined>;
-  create(input: PostInput): Promise<StoredPost>;
-  /** Returns the post unchanged when its status no longer allows editing (see `isEditable`). */
-  update(id: string, changes: Partial<PostInput>): Promise<StoredPost | undefined>;
+  create(input: PostInput, context?: ActionContext): Promise<StoredPost>;
+  /**
+   * Creates every post or none. When approval is required they are created as
+   * drafts awaiting approval, with `scheduledFor` as the planned time.
+   */
+  createMany(inputs: (PostInput & { scheduledFor: Date })[], context?: ActionContext): Promise<StoredPost[]>;
+  /**
+   * Returns the post unchanged when its status no longer allows editing (see
+   * `isEditable`). When approval is required, changing a scheduled post's
+   * content takes it out of the queue: it becomes a draft to be approved again.
+   */
+  update(id: string, changes: Partial<PostInput>, context?: ActionContext): Promise<StoredPost | undefined>;
   /**
    * Moves a draft (or an already scheduled post) into the worker's queue,
    * applying `changes` in the same transition. Returns the post unchanged when
    * its status does not allow scheduling, so the caller can report a conflict.
    */
-  schedule(id: string, scheduledFor: Date, changes?: Partial<PostInput>): Promise<StoredPost | undefined>;
+  schedule(id: string, scheduledFor: Date, changes?: Partial<PostInput>, context?: ActionContext): Promise<StoredPost | undefined>;
   /** Returns the post unchanged when it is already claimed or terminal. */
-  cancel(id: string): Promise<StoredPost | undefined>;
+  cancel(id: string, context?: ActionContext): Promise<StoredPost | undefined>;
   /**
    * Publishes a draft, scheduled or failed post right away, applying `changes`
    * in the same transition. Platforms that already succeeded are skipped, so
@@ -65,7 +103,17 @@ export interface PostRepository {
    * `published`, or `failed` with `lastError` — it is not retried
    * automatically, the caller decides whether to retry or reschedule.
    */
-  publishNow(id: string, publisher: PostPublisher, changes?: Partial<PostInput>): Promise<PublishNowResult | undefined>;
+  publishNow(id: string, publisher: PostPublisher, changes?: Partial<PostInput>, context?: ActionContext): Promise<PublishNowResult | undefined>;
+  /** Submits a draft or failed post's current content for approval. */
+  submit(id: string, context?: ActionContext): Promise<ReviewResult | undefined>;
+  /**
+   * Approves or rejects the pending submission made at `submittedAt`. Naming the
+   * submission means content that was edited and resubmitted while the
+   * reviewer was reading is never approved unseen.
+   */
+  review(id: string, decision: { approve: boolean; submittedAt: Date; note?: string }, context?: ActionContext): Promise<ReviewResult | undefined>;
+  /** The post's audit trail, oldest first; undefined when the post does not exist. */
+  events(id: string): Promise<PostEvent[] | undefined>;
 }
 
 /**
@@ -86,19 +134,54 @@ export const draftOf = (post: StoredPost): PostDraft => ({
   ...(post.platformOverrides ? { perPlatformOverrides: post.platformOverrides } : {}),
 });
 
-/** Applies content changes to an in-memory post, dropping the overrides key when they are cleared. */
+/** A post's content in a canonical form, so equal content compares equal whatever its key or platform order. */
+function contentKey(post: Pick<StoredPost, "text" | "media" | "platforms" | "platformOverrides">): string {
+  return JSON.stringify([
+    post.text,
+    post.media.map(({ url, kind, altText }) => [url, kind, altText ?? ""]),
+    [...post.platforms].sort(),
+    Object.entries(post.platformOverrides ?? {}).map(([platform, override]) => [platform, override.text]).sort(),
+  ]);
+}
+
+/**
+ * Applies content changes to a post, dropping the overrides key when they are
+ * cleared. Approval belongs to the exact content that was reviewed, so it is
+ * dropped as soon as that content differs.
+ */
 function withChanges(post: StoredPost, changes: Partial<PostInput> = {}): StoredPost {
-  const { platformOverrides, ...rest } = {
+  const { platformOverrides, approval, ...rest } = {
     ...post,
     ...(changes.text !== undefined ? { text: changes.text } : {}),
     ...(changes.media !== undefined ? { media: changes.media } : {}),
     ...(changes.platforms !== undefined ? { platforms: changes.platforms } : {}),
     ...(changes.platformOverrides !== undefined ? { platformOverrides: changes.platformOverrides } : {}),
   };
-  return hasOverrides(platformOverrides) ? { ...rest, platformOverrides } : rest;
+  const changed: StoredPost = hasOverrides(platformOverrides) ? { ...rest, platformOverrides } : rest;
+  return approval && contentKey(changed) === contentKey(post) ? { ...changed, approval } : changed;
 }
 
 export class PostValidationError extends Error {}
+export class ApprovalRequiredError extends Error {
+  constructor() {
+    super("This content must be approved before it can be scheduled or published — save it as a draft and submit it for approval");
+    this.name = "ApprovalRequiredError";
+  }
+}
+
+function assertApproved(post: Pick<StoredPost, "approval">, context: ActionContext | undefined): void {
+  if (context?.requireApproval && post.approval?.status !== "approved") throw new ApprovalRequiredError();
+}
+
+/** The actor recorded when a caller passes no context. */
+const actorOf = (context: ActionContext | undefined) => context?.actor ?? "system";
+/** Submitting is for content that is not queued, live or already under review. */
+const canSubmit = (post: StoredPost) => (post.status === "draft" || post.status === "failed") && (!post.approval || post.approval.status === "rejected");
+const canReview = (post: StoredPost, submittedAt: Date) =>
+  (post.status === "draft" || post.status === "failed") && post.approval?.status === "pending" && post.approval.at === submittedAt.toISOString();
+/** An approved post whose content changed while it was queued must leave the queue. */
+const mustUnschedule = (before: StoredPost, after: StoredPost, context: ActionContext | undefined) =>
+  Boolean(context?.requireApproval) && before.status === "scheduled" && contentKey(before) !== contentKey(after);
 
 function validatePublishable(post: Pick<StoredPost, "platforms" | "text" | "platformOverrides">): void {
   if (!post.platforms.length) throw new PostValidationError("At least one platform is required");
@@ -111,10 +194,23 @@ function validatePublishable(post: Pick<StoredPost, "platforms" | "text" | "plat
 /** Used when no DATABASE_URL is configured (e.g. the mock-mode demo). */
 export function createMemoryPostRepository(): PostRepository {
   const posts = new Map<string, StoredPost>();
+  const trail = new Map<string, PostEvent[]>();
+  const record = (id: string, context: ActionContext | undefined, action: PostEventAction, detail?: string) => {
+    trail.set(id, [...(trail.get(id) ?? []), { actor: actorOf(context), action, ...(detail ? { detail } : {}), createdAt: new Date().toISOString() }]);
+  };
   const put = (post: StoredPost) => {
     posts.set(post.id, post);
     return post;
   };
+  const build = (input: PostInput) => withChanges({
+    id: randomUUID(),
+    text: input.text,
+    media: input.media ?? [],
+    platforms: input.platforms ?? [],
+    status: input.scheduledFor ? "scheduled" : "draft",
+    scheduledFor: input.scheduledFor?.toISOString(),
+    createdAt: new Date().toISOString(),
+  }, { platformOverrides: input.platformOverrides });
   return {
     async list(status) {
       // Map iteration follows insertion (creation) order.
@@ -123,20 +219,33 @@ export function createMemoryPostRepository(): PostRepository {
     async get(id) {
       return posts.get(id);
     },
-    async create(input) {
-      const post = withChanges({
-        id: randomUUID(),
-        text: input.text,
-        media: input.media ?? [],
-        platforms: input.platforms ?? [],
-        status: input.scheduledFor ? "scheduled" : "draft",
-        scheduledFor: input.scheduledFor?.toISOString(),
-        createdAt: new Date().toISOString(),
-      }, { platformOverrides: input.platformOverrides });
-      if (post.status === "scheduled") validatePublishable(post);
+    async create(input, context) {
+      const post = build(input);
+      if (post.status === "scheduled") {
+        validatePublishable(post);
+        assertApproved(post, context);
+      }
+      record(post.id, context, "created");
+      if (post.status === "scheduled") record(post.id, context, "scheduled", post.scheduledFor);
       return put(post);
     },
-    async update(id, changes) {
+    async createMany(inputs, context) {
+      const built = inputs.map((input): StoredPost => {
+        const post = build(input);
+        validatePublishable(post);
+        return context?.requireApproval
+          ? { ...post, status: "draft", approval: { status: "pending", by: actorOf(context), at: new Date().toISOString() } }
+          : post;
+      });
+      for (const post of built) {
+        put(post);
+        record(post.id, context, "created");
+        if (post.approval) record(post.id, context, "submitted");
+        else record(post.id, context, "scheduled", post.scheduledFor);
+      }
+      return built;
+    },
+    async update(id, changes, context) {
       const post = posts.get(id);
       if (!post) return undefined;
       if (!editable.has(post.status)) return post;
@@ -145,29 +254,55 @@ export function createMemoryPostRepository(): PostRepository {
         ...(changes.scheduledFor !== undefined ? { scheduledFor: changes.scheduledFor.toISOString() } : {}),
       };
       if (updated.status === "scheduled") validatePublishable(updated);
+      if (mustUnschedule(post, updated, context)) updated.status = "draft";
+      record(id, context, "edited", updated.status === post.status ? undefined : "Removed from the queue: the content changed");
       return put(updated);
     },
-    async schedule(id, scheduledFor, changes) {
+    async schedule(id, scheduledFor, changes, context) {
       const post = posts.get(id);
       if (!post) return undefined;
       if (!schedulable.has(post.status)) return post;
       const updated = { ...withChanges(post, changes), status: "scheduled" as const, scheduledFor: scheduledFor.toISOString() };
       validatePublishable(updated);
+      assertApproved(updated, context);
+      record(id, context, "scheduled", updated.scheduledFor);
       return put(updated);
     },
-    async cancel(id) {
+    async cancel(id, context) {
       const post = posts.get(id);
       if (!post) return undefined;
       if (!cancellable.has(post.status)) return post;
+      record(id, context, "cancelled");
       return put({ ...post, status: "cancelled" });
     },
-    async publishNow(id, publisher, changes) {
+    async submit(id, context) {
+      const post = posts.get(id);
+      if (!post) return undefined;
+      if (!canSubmit(post)) return { ok: false, post };
+      validatePublishable(post);
+      record(id, context, "submitted");
+      return { ok: true, post: put({ ...post, approval: { status: "pending", by: actorOf(context), at: new Date().toISOString() } }) };
+    },
+    async review(id, { approve, submittedAt, note }, context) {
+      const post = posts.get(id);
+      if (!post) return undefined;
+      if (!canReview(post, submittedAt)) return { ok: false, post };
+      const status = approve ? "approved" : "rejected";
+      record(id, context, status, note);
+      return { ok: true, post: put({ ...post, approval: { status, by: actorOf(context), at: new Date().toISOString(), ...(note ? { note } : {}) } }) };
+    },
+    async events(id) {
+      return posts.has(id) ? (trail.get(id) ?? []) : undefined;
+    },
+    async publishNow(id, publisher, changes, context) {
       const post = posts.get(id);
       if (!post) return undefined;
       if (!schedulable.has(post.status)) return { claimed: false, post };
       // Claimed synchronously, before the first await, so a concurrent request sees "publishing" and is refused.
       const merged = withChanges(post, changes);
       validatePublishable(merged);
+      assertApproved(merged, context);
+      record(id, context, "publish_requested");
       const claimed = put({ ...merged, status: "publishing", scheduledFor: new Date().toISOString() });
       const attempts = new Map((claimed.attempts ?? []).map((attempt) => [attempt.platform, attempt]));
       const results: PlatformOutcome[] = [];
@@ -229,6 +364,16 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
       nextAttemptAt: row.nextAttemptAt?.toISOString(),
       createdAt: row.createdAt.toISOString(),
       ...(row.lastError ? { lastError: row.lastError } : {}),
+      ...(row.approvalStatus !== "NONE" && row.approvalAt
+        ? {
+            approval: {
+              status: row.approvalStatus.toLowerCase() as ApprovalStatus,
+              by: row.approvalBy ?? "system",
+              at: row.approvalAt.toISOString(),
+              ...(row.approvalNote ? { note: row.approvalNote } : {}),
+            },
+          }
+        : {}),
       ...(row.attempts?.length
         ? {
             attempts: row.attempts.map((attempt) => ({
@@ -255,6 +400,19 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
     ...(changes?.platforms !== undefined ? { platforms: changes.platforms.map(toPlatformEnum) } : {}),
     ...(changes?.platformOverrides !== undefined ? { platformOverrides: changes.platformOverrides as object } : {}),
   });
+  /** Clears a stored approval that `after` no longer carries. */
+  const approvalReset = (before: StoredPost, after: StoredPost) =>
+    before.approval && !after.approval ? { approvalStatus: "NONE" as const, approvalBy: null, approvalAt: null, approvalNote: null } : {};
+  const event = (context: ActionContext | undefined, action: PostEventAction, detail?: string) => ({ actor: actorOf(context), action, detail: detail ?? null });
+  const createData = (input: PostInput) => ({
+    content: input.text,
+    mediaUrls: (input.media ?? []) as unknown as object,
+    platforms: (input.platforms ?? []).map(toPlatformEnum),
+    ...(hasOverrides(input.platformOverrides) ? { platformOverrides: input.platformOverrides as object } : {}),
+    scheduledFor: input.scheduledFor ?? null,
+  });
+  const pending = (context: ActionContext | undefined) =>
+    ({ approvalStatus: "PENDING", approvalBy: actorOf(context), approvalAt: new Date(), approvalNote: null }) as const;
 
   return {
     async list(status) {
@@ -269,52 +427,79 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
       const row = await find(id);
       return row ? toPost(row) : undefined;
     },
-    async create(input) {
+    async create(input, context) {
       if (input.scheduledFor) {
         validatePublishable({ text: input.text, platforms: input.platforms ?? [], platformOverrides: input.platformOverrides });
+        assertApproved({}, context);
       }
       const row = await prisma.post.create({
         data: {
-          content: input.text,
-          mediaUrls: (input.media ?? []) as unknown as object,
-          platforms: (input.platforms ?? []).map(toPlatformEnum),
-          ...(hasOverrides(input.platformOverrides) ? { platformOverrides: input.platformOverrides as object } : {}),
+          ...createData(input),
           status: input.scheduledFor ? "SCHEDULED" : "DRAFT",
-          scheduledFor: input.scheduledFor ?? null,
+          events: { create: [event(context, "created"), ...(input.scheduledFor ? [event(context, "scheduled", input.scheduledFor.toISOString())] : [])] },
         },
         include: { attempts: true },
       });
       return toPost(row);
     },
-    async update(id, changes) {
+    async createMany(inputs, context) {
+      for (const input of inputs) validatePublishable({ text: input.text, platforms: input.platforms ?? [], platformOverrides: input.platformOverrides });
+      const requireApproval = Boolean(context?.requireApproval);
+      return prisma.$transaction(async (tx) => {
+        const created: StoredPost[] = [];
+        for (const input of inputs) {
+          const row = await tx.post.create({
+            data: {
+              ...createData(input),
+              status: requireApproval ? "DRAFT" : "SCHEDULED",
+              ...(requireApproval ? pending(context) : {}),
+              events: { create: [event(context, "created"), requireApproval ? event(context, "submitted") : event(context, "scheduled", input.scheduledFor.toISOString())] },
+            },
+            include: { attempts: true },
+          });
+          created.push(toPost(row));
+        }
+        return created;
+      }, { timeout: 60_000 });
+    },
+    async update(id, changes, context) {
       return withLockedPost(id, async (tx, row) => {
         if (!row) return undefined;
         const post = toPost(row);
         if (!editable.has(post.status)) return post;
-        if (post.status === "scheduled") validatePublishable(withChanges(post, changes));
+        const merged = withChanges(post, changes);
+        if (post.status === "scheduled") validatePublishable(merged);
+        const unschedule = mustUnschedule(post, merged, context);
         const updated = await tx.post.update({
           where: { id },
           data: {
             ...contentChanges(changes),
+            ...approvalReset(post, merged),
             ...(changes.scheduledFor !== undefined ? { scheduledFor: changes.scheduledFor } : {}),
+            ...(unschedule ? { status: "DRAFT", nextAttemptAt: null } : {}),
+            events: { create: event(context, "edited", unschedule ? "Removed from the queue: the content changed" : undefined) },
           },
           include: { attempts: true },
         });
         return toPost(updated);
       });
     },
-    async schedule(id, scheduledFor, changes) {
+    async schedule(id, scheduledFor, changes, context) {
       // Requeuing starts a fresh retry budget, so a failed post that exhausted
       // its attempts gets the full set again rather than a single try.
       return withLockedPost(id, async (tx, row) => {
         if (!row) return undefined;
         const post = toPost(row);
         if (!schedulable.has(post.status)) return post;
-        validatePublishable(withChanges(post, changes));
+        const merged = withChanges(post, changes);
+        validatePublishable(merged);
+        assertApproved(merged, context);
         const updated = await tx.post.update({
           where: { id },
           data: {
             ...contentChanges(changes),
+            ...approvalReset(post, merged),
+            events: { create: event(context, "scheduled", scheduledFor.toISOString()) },
             status: "SCHEDULED",
             scheduledFor,
             attemptCount: 0,
@@ -327,27 +512,75 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
         return toPost(updated);
       });
     },
-    async cancel(id) {
+    async cancel(id, context) {
       // A post the worker already claimed is mid-publish; cancelling it would
       // not stop the in-flight platform calls, so the update is conditional on
       // a still-cancellable status rather than on a separate status read.
-      await prisma.post.updateMany({
-        where: { id, status: { in: [...cancellable].map(toStatusEnum) } },
-        data: { status: "CANCELLED", scheduledFor: null, nextAttemptAt: null, claimExpiresAt: null, claimToken: null },
+      await prisma.$transaction(async (tx) => {
+        const { count } = await tx.post.updateMany({
+          where: { id, status: { in: [...cancellable].map(toStatusEnum) } },
+          data: { status: "CANCELLED", scheduledFor: null, nextAttemptAt: null, claimExpiresAt: null, claimToken: null },
+        });
+        if (count) await tx.postEvent.create({ data: { postId: id, ...event(context, "cancelled") } });
       });
       const row = await find(id);
       return row ? toPost(row) : undefined;
     },
-    async publishNow(id, publisher, changes) {
+    async submit(id, context) {
+      return withLockedPost(id, async (tx, row): Promise<ReviewResult | undefined> => {
+        if (!row) return undefined;
+        const post = toPost(row);
+        if (!canSubmit(post)) return { ok: false, post };
+        validatePublishable(post);
+        const updated = await tx.post.update({
+          where: { id },
+          data: { ...pending(context), events: { create: event(context, "submitted") } },
+          include: { attempts: true },
+        });
+        return { ok: true, post: toPost(updated) };
+      });
+    },
+    async review(id, { approve, submittedAt, note }, context) {
+      return withLockedPost(id, async (tx, row): Promise<ReviewResult | undefined> => {
+        if (!row) return undefined;
+        const post = toPost(row);
+        if (!canReview(post, submittedAt)) return { ok: false, post };
+        const updated = await tx.post.update({
+          where: { id },
+          data: {
+            approvalStatus: approve ? "APPROVED" : "REJECTED",
+            approvalBy: actorOf(context),
+            approvalAt: new Date(),
+            approvalNote: note || null,
+            events: { create: event(context, approve ? "approved" : "rejected", note) },
+          },
+          include: { attempts: true },
+        });
+        return { ok: true, post: toPost(updated) };
+      });
+    },
+    async events(id) {
+      const row = await prisma.post.findUnique({ where: { id }, select: { events: { orderBy: [{ createdAt: "asc" }, { id: "asc" }] } } });
+      return row?.events.map(({ actor, action, detail, createdAt }) => ({
+        actor,
+        action: action as PostEventAction,
+        ...(detail ? { detail } : {}),
+        createdAt: createdAt.toISOString(),
+      }));
+    },
+    async publishNow(id, publisher, changes, context) {
       // The claim is the same lease the worker uses, so the worker can neither
       // pick the post up mid-publish nor lose it if this process dies.
       const result = await withLockedPost(id, async (tx, row) => {
         if (!row) return undefined;
         const post = toPost(row);
         if (!schedulable.has(post.status)) return { claimed: false as const, post };
-        validatePublishable(withChanges(post, changes));
-        const claimed = await claimPost(tx, id, `api-${randomUUID()}`, { data: contentChanges(changes) });
+        const merged = withChanges(post, changes);
+        validatePublishable(merged);
+        assertApproved(merged, context);
+        const claimed = await claimPost(tx, id, `api-${randomUUID()}`, { data: { ...contentChanges(changes), ...approvalReset(post, merged) } });
         if (!claimed) throw new Error("Post claim failed while locked");
+        await tx.postEvent.create({ data: { postId: id, ...event(context, "publish_requested") } });
         return { claimed: true as const, post: claimed };
       });
       if (!result || !result.claimed) return result;

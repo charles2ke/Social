@@ -5,7 +5,7 @@ export const mediaKinds = ["image", "video"] as const;
 export type MediaKind = (typeof mediaKinds)[number];
 export type MediaAttachment = { url: string; kind: MediaKind; altText?: string };
 /** Per-platform publishing limits for image/video attachments. */
-export type MediaConstraints = { maxAttachments: number; allowsMixedKinds: boolean; requiresMedia?: boolean; requiresKind?: MediaKind };
+export type MediaConstraints = { maxAttachments: number; maxVideos?: number; allowsMixedKinds: boolean; requiresMedia?: boolean; requiresKind?: MediaKind };
 /**
  * Per-platform text limits in characters (UTF-16 code units). When
  * `titleMaxLength` is set the platform publishes the first line as a title,

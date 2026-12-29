@@ -1,11 +1,17 @@
-import { requireExternalId, type PlatformSpec } from "./base.js";
+import { requireExternalId, type AdapterContext, type PlatformSpec } from "./base.js";
 import { GRAPH_API, insightValue, metaOAuth, type GraphInsights } from "./meta.js";
 
-/** Publishes to a Facebook Page feed via the Graph API. */
+const graphPost = <T>(ctx: AdapterContext, path: string, body: Record<string, unknown>) =>
+  ctx.request<T>(`${GRAPH_API}/${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+/**
+ * Publishes to a Facebook Page via the Graph API. Images and videos become
+ * native media: Facebook fetches each one from its public URL.
+ */
 export const facebookSpec: PlatformSpec = {
   id: "facebook",
   capabilities: { text: true, image: true, video: true, schedule: true, analytics: true },
-  mediaConstraints: { maxAttachments: 10, allowsMixedKinds: false },
+  mediaConstraints: { maxAttachments: 10, maxVideos: 1, allowsMixedKinds: false },
   textConstraints: { maxLength: 63206 },
   oauth: metaOAuth(["pages_show_list", "pages_manage_posts", "pages_read_engagement", "read_insights"]),
   async getProfile(ctx) {
@@ -24,16 +30,30 @@ export const facebookSpec: PlatformSpec = {
     return { id: page.id, name: page.name ?? page.id };
   },
   async publish(ctx, post) {
-    const pageId = requireExternalId(ctx);
-    // The feed endpoint takes a single link; multi-asset posts need /photos uploads, which are not implemented.
-    if (post.media.length > 1) throw new Error("Facebook publishing currently supports a single image or video URL");
-    const link = post.media[0]?.url;
-    const created = await ctx.request<{ id: string }>(`${GRAPH_API}/${encodeURIComponent(pageId)}/feed`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: post.text, ...(link ? { link } : {}) }),
+    const pageId = encodeURIComponent(requireExternalId(ctx));
+    const published = (id: string) => ({ platformPostId: id, url: `https://www.facebook.com/${id}`, publishedAt: new Date() });
+    const [first, ...others] = post.media;
+    if (first?.kind === "video") {
+      const video = await graphPost<{ id: string }>(ctx, `${pageId}/videos`, { file_url: first.url, description: post.text });
+      return published(video.id);
+    }
+    const altText = (image: { altText?: string }) => (image.altText ? { alt_text_custom: image.altText } : {});
+    if (first && !others.length) {
+      // `id` is the photo; `post_id` is the feed story that analytics are reported for.
+      const photo = await graphPost<{ id: string; post_id?: string }>(ctx, `${pageId}/photos`, { url: first.url, caption: post.text, ...altText(first) });
+      return published(photo.post_id ?? photo.id);
+    }
+    // Several images are uploaded unpublished, then attached to a single feed post.
+    const attached: { media_fbid: string }[] = [];
+    for (const image of post.media) {
+      const photo = await graphPost<{ id: string }>(ctx, `${pageId}/photos`, { url: image.url, published: false, ...altText(image) });
+      attached.push({ media_fbid: photo.id });
+    }
+    const created = await graphPost<{ id: string }>(ctx, `${pageId}/feed`, {
+      message: post.text,
+      ...(attached.length ? { attached_media: attached } : {}),
     });
-    return { platformPostId: created.id, url: `https://www.facebook.com/${created.id}`, publishedAt: new Date() };
+    return published(created.id);
   },
   async getAnalytics(ctx, ref) {
     const id = encodeURIComponent(ref.platformPostId);

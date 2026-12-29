@@ -118,6 +118,77 @@ describe("publishing", () => {
     await expect(createAdapters({ env, fetch: doFetch }).instagram.publish(token, { text: "No media" })).rejects.toThrow(/image or video/);
   });
 
+  const bodyOf = (call: Call) => JSON.parse(String(call.init?.body));
+
+  it("publishes a single Facebook image as a native photo", async () => {
+    const { calls, doFetch } = stubFetch([{ body: { id: "photo-1", post_id: "acct-1_9" } }]);
+    const media = [{ url: "https://cdn.example/a.jpg", kind: "image" as const, altText: "A lake" }];
+    const result = await createAdapters({ env, fetch: doFetch }).facebook.publish(token, { text: "Caption", media });
+    expect(calls.map((call) => call.url)).toEqual(["https://graph.facebook.com/v21.0/acct-1/photos"]);
+    expect(bodyOf(calls[0])).toEqual({ url: "https://cdn.example/a.jpg", caption: "Caption", alt_text_custom: "A lake" });
+    expect(result.platformPostId).toBe("acct-1_9");
+  });
+
+  it("attaches several Facebook images to one feed post", async () => {
+    const { calls, doFetch } = stubFetch([{ body: { id: "p1" } }, { body: { id: "p2" } }, { body: { id: "acct-1_10" } }]);
+    const result = await createAdapters({ env, fetch: doFetch }).facebook.publish(token, { text: "Album", mediaUrls: ["https://cdn.example/a.jpg", "https://cdn.example/b.png"] });
+    expect(calls.map((call) => call.url.split("/").pop())).toEqual(["photos", "photos", "feed"]);
+    expect(bodyOf(calls[0])).toMatchObject({ published: false });
+    expect(bodyOf(calls[2])).toEqual({ message: "Album", attached_media: [{ media_fbid: "p1" }, { media_fbid: "p2" }] });
+    expect(result.platformPostId).toBe("acct-1_10");
+  });
+
+  it("publishes a Facebook video natively", async () => {
+    const { calls, doFetch } = stubFetch([{ body: { id: "video-1" } }]);
+    await createAdapters({ env, fetch: doFetch }).facebook.publish(token, { text: "Clip", mediaUrls: ["https://cdn.example/a.mp4"] });
+    expect(calls[0].url).toBe("https://graph.facebook.com/v21.0/acct-1/videos");
+    expect(bodyOf(calls[0])).toEqual({ file_url: "https://cdn.example/a.mp4", description: "Clip" });
+  });
+
+  const registered = (asset: string, uploadUrl = `https://api.linkedin.com/mediaUpload/${asset}`) => ({
+    body: { value: { asset, uploadMechanism: { "com.linkedin.digitalmedia.uploading.MediaUploadHttpRequest": { uploadUrl, headers: {} } } } },
+  });
+  const downloadAs = (contentType: string) => async (url: string) => ({ bytes: new TextEncoder().encode(url), contentType });
+
+  it("uploads LinkedIn images and shares their assets", async () => {
+    const { calls, doFetch } = stubFetch([registered("urn:a"), { status: 201, body: "" }, registered("urn:b"), { status: 201, body: "" }, { body: { id: "urn:li:share:2" } }]);
+    const linkedin = createAdapters({ env, fetch: doFetch, download: downloadAs("image/png") }).linkedin;
+    const result = await linkedin.publish(token, { text: "Pics", media: [{ url: "https://cdn.example/a.png", kind: "image", altText: "Chart" }, { url: "https://cdn.example/b.png", kind: "image" }] });
+    expect(calls[0].url).toBe("https://api.linkedin.com/v2/assets?action=registerUpload");
+    expect(bodyOf(calls[0]).registerUploadRequest).toMatchObject({ owner: "urn:li:person:acct-1", recipes: ["urn:li:digitalmediaRecipe:feedshare-image"] });
+    expect(calls[1]).toMatchObject({ url: "https://api.linkedin.com/mediaUpload/urn:a", init: { method: "PUT" } });
+    expect(new TextDecoder().decode(calls[1].init?.body as Uint8Array)).toBe("https://cdn.example/a.png");
+    expect(bodyOf(calls[4]).specificContent["com.linkedin.ugc.ShareContent"]).toMatchObject({
+      shareMediaCategory: "IMAGE",
+      media: [{ status: "READY", media: "urn:a", description: { text: "Chart" } }, { status: "READY", media: "urn:b" }],
+    });
+    expect(result.platformPostId).toBe("urn:li:share:2");
+  });
+
+  it("uploads a LinkedIn video with the video recipe", async () => {
+    const { calls, doFetch } = stubFetch([registered("urn:v"), { status: 201, body: "" }, { body: { id: "urn:li:share:3" } }]);
+    await createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, { text: "Clip", mediaUrls: ["https://cdn.example/a.mp4"] });
+    expect(bodyOf(calls[0]).registerUploadRequest.recipes).toEqual(["urn:li:digitalmediaRecipe:feedshare-video"]);
+    expect(bodyOf(calls[2]).specificContent["com.linkedin.ugc.ShareContent"].shareMediaCategory).toBe("VIDEO");
+  });
+
+  it("never sends the LinkedIn token to another host, or posts after a failed upload", async () => {
+    for (const url of ["https://evil.example/upload", "http://api.linkedin.com/upload", "https://evillinkedin.com/upload"]) {
+      const { calls, doFetch } = stubFetch([registered("urn:a", url)]);
+      await expect(createAdapters({ env, fetch: doFetch, download: downloadAs("image/png") }).linkedin.publish(token, { text: "Hi", mediaUrls: ["https://cdn.example/a.png"] })).rejects.toThrow(/unexpected upload URL/);
+      expect(calls).toHaveLength(1);
+    }
+    const failed = stubFetch([registered("urn:a"), { status: 500, body: "nope" }]);
+    await expect(createAdapters({ env, fetch: failed.doFetch, download: downloadAs("image/png") }).linkedin.publish(token, { text: "Hi", mediaUrls: ["https://cdn.example/a.png"] })).rejects.toBeInstanceOf(PlatformApiError);
+    expect(failed.calls).toHaveLength(2);
+  });
+
+  it("rejects LinkedIn media of the wrong type before registering an upload", async () => {
+    const { calls, doFetch } = stubFetch([]);
+    await expect(createAdapters({ env, fetch: doFetch, download: downloadAs("text/html") }).linkedin.publish(token, { text: "Hi", mediaUrls: ["https://cdn.example/a.png"] })).rejects.toThrow(/not an image/);
+    expect(calls).toHaveLength(0);
+  });
+
   it("applies per-platform overrides", async () => {
     const { calls, doFetch } = stubFetch([{ body: { id: "post-1" } }]);
     await createAdapters({ env, fetch: doFetch }).facebook.publish(token, { text: "Generic", perPlatformOverrides: { facebook: { text: "Tailored" } } });
