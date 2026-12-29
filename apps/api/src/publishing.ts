@@ -2,7 +2,8 @@ import { redactSecrets, type MediaAttachment, type PlatformId, type PostDraft, t
 import { publishTargets, recordAttempt, renewClaim, type Post, type PrismaClient } from "@social/db";
 import { hasOverrides, storedOverrides } from "./overrides.js";
 
-export type PublishFn = (platform: PlatformId, draft: PostDraft) => Promise<PublishResult>;
+/** When provided, bind credentials to this attempt's account; null means no stored account. */
+export type PublishFn = (platform: PlatformId, draft: PostDraft, accountId?: string | null) => Promise<PublishResult>;
 
 /** What one publish attempt did on one platform. */
 export type PlatformOutcome =
@@ -101,7 +102,7 @@ export async function publishClaimedPost(options: {
       // PENDING row rather than looking like an attempt that never happened.
       await recordAttempt(prisma, { postId: post.id, platform: target, accountId: accountId ?? null, status: "PENDING" });
       try {
-        const result = await options.publish(platform, draft);
+        const result = await options.publish(platform, draft, accountId ?? null);
         await recordAttempt(prisma, {
           postId: post.id,
           platform: target,

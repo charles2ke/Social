@@ -19,6 +19,91 @@ beforeEach(async () => {
 const published = async (platform: PlatformId) => ({ platformPostId: `${platform}-1`, publishedAt: new Date() });
 
 describe("Postgres post repository", () => {
+  it("selects analytics by each successful attempt's actual completion time", async () => {
+    const stale = new Date(Date.now() - 40 * 86_400_000);
+    const recent = new Date();
+    const post = await posts.create({ text: "Overdue", platforms: ["linkedin", "facebook"], scheduledFor: stale });
+    await prisma.platformPublishAttempt.createMany({
+      data: [
+        { postId: post.id, platform: "LINKEDIN", status: "SUCCESS", externalPostId: "today", completedAt: recent },
+        { postId: post.id, platform: "FACEBOOK", status: "SUCCESS", externalPostId: "old", completedAt: stale },
+      ],
+    });
+    expect(await posts.analyticsAttempts(new Date(Date.now() - 30 * 86_400_000))).toEqual([
+      { postId: post.id, platform: "linkedin", externalPostId: "today", completedAt: recent.toISOString() },
+    ]);
+    expect((await posts.get(post.id))?.attempts?.find(({ platform }) => platform === "linkedin")?.completedAt).toBe(recent.toISOString());
+    expect(await posts.texts([])).toEqual([]);
+    expect(await posts.texts([post.id])).toEqual([{ id: post.id, text: "Overdue" }]);
+  });
+
+  it("serializes bulk queue creation with the first member's insertion", async () => {
+    let release = () => {};
+    let ready: () => void = () => {};
+    const locked = new Promise<void>((resolve) => { ready = resolve; });
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const membership = prisma.$transaction(async (tx) => {
+      await tx.member.create({ data: { name: "Edie", role: "EDITOR", tokenHash: "bulk-test" } });
+      ready();
+      await hold;
+    });
+    await locked;
+    let finished = false;
+    const importing = posts.createMany(
+      [{ text: "Bulk", platforms: ["linkedin"], scheduledFor: new Date(Date.now() + 60_000) }],
+      { actor: "Admin", actorId: "admin", requireApproval: false },
+    ).then((created) => { finished = true; return created; });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(finished).toBe(false);
+    } finally {
+      release();
+      await membership;
+    }
+    try {
+      expect(await importing).toMatchObject([{ status: "draft", approval: { status: "pending" } }]);
+    } finally {
+      await prisma.member.deleteMany();
+    }
+  });
+
+  it("holds the membership lock until the entire bulk import commits", async () => {
+    let release = () => {};
+    let ready: () => void = () => {};
+    const locked = new Promise<void>((resolve) => { ready = resolve; });
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const client = prisma.$extends({
+      query: {
+        post: {
+          async create({ args, query }) {
+            const row = await query(args);
+            ready();
+            await hold;
+            return row;
+          },
+        },
+      },
+    });
+    const repository = await createPrismaPostRepository({ prisma: client as typeof prisma });
+    const importing = repository.createMany(
+      [{ text: "Bulk", platforms: ["linkedin"], scheduledFor: new Date(Date.now() + 60_000) }],
+      { actor: "Admin", requireApproval: false },
+    );
+    await locked;
+    let added = false;
+    const membership = prisma.member.create({ data: { name: "Rae", role: "REVIEWER", tokenHash: "bulk-test-2" } })
+      .then(() => { added = true; });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(added).toBe(false);
+    } finally {
+      release();
+    }
+    expect(await importing).toMatchObject([{ status: "scheduled" }]);
+    await membership;
+    await prisma.member.deleteMany();
+  });
+
   it.each(["update", "schedule", "publish-platforms", "publish-override"] as const)(
     "validates the committed state after waiting for a concurrent %s edit",
     async (operation) => {

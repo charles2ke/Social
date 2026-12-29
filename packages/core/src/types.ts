@@ -14,7 +14,7 @@ export type MediaConstraints = { maxAttachments: number; maxVideos?: number; all
 export type TextConstraints = { maxLength?: number; titleMaxLength?: number };
 /** `externalId` is the platform-side account id (page id, IG user id, LinkedIn URN…) resolved at connect time; publishing endpoints are scoped to it. */
 export type TokenSet = { accessToken: string; refreshToken?: string; expiresAt?: Date; externalId?: string };
-export type Profile = { id: string; name: string; avatarUrl?: string };
+export type Profile = { id: string; name: string; avatarUrl?: string; accessToken?: string };
 export type PostDraft = { id?: string; text: string; mediaUrls?: string[]; media?: MediaAttachment[]; perPlatformOverrides?: Record<string, Partial<PostDraft>> };
 /** Text that replaces a post's main text on one platform. */
 export type PlatformOverride = { text: string };

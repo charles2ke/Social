@@ -60,8 +60,8 @@ describe.each(["memory", "postgres"] as const)("team workflow on %s storage", (s
     expect(session.status).toBe(201);
     return { id: added.body.member.id as string, accessToken: added.body.token as string, session: session.body.token as string };
   };
-  const approve = (token: string, post: { id: string; approval: { at: string } }, decision = "approve", note?: string) =>
-    call(token, `/posts/${post.id}/review`, { decision, submittedAt: post.approval.at, ...(note ? { note } : {}) });
+  const approve = (token: string, post: { id: string; approval: { at: string; submissionId: string } }, decision = "approve", note?: string) =>
+    call(token, `/posts/${post.id}/review`, { decision, submissionId: post.approval.submissionId, submittedAt: post.approval.at, ...(note ? { note } : {}) });
 
   it("keeps a lone admin free of approvals", async () => {
     expect((await call(adminToken, "/me")).body).toEqual({ name: "Admin", role: "admin", approvalRequired: false });
@@ -162,6 +162,49 @@ describe.each(["memory", "postgres"] as const)("team workflow on %s storage", (s
     const edited = await call(editor.session, `/drafts/${id}`, { text: "Changed later" });
     expect(edited).toMatchObject({ status: 200, body: { status: "draft" } });
     expect(edited.body).not.toHaveProperty("approval");
+  });
+
+  it("rejects a stale review even when the new submission has the same timestamp", async () => {
+    const editor = await join("Edie", "editor");
+    const { id } = (await call(editor.session, "/drafts", { text: "First", platforms: ["linkedin"] })).body;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date());
+      const old = (await call(editor.session, `/posts/${id}/submit`, {})).body;
+      await call(editor.session, `/drafts/${id}`, { text: "Unseen" });
+      const current = (await call(editor.session, `/posts/${id}/submit`, {})).body;
+      expect(current.approval.at).toBe(old.approval.at);
+      expect(current.approval.submissionId).not.toBe(old.approval.submissionId);
+      expect((await approve(adminToken, old)).status).toBe(409);
+      expect((await call(adminToken, `/posts/${id}/review`, { decision: "approve", submittedAt: current.approval.at })).status).toBe(400);
+      expect((await approve(adminToken, current)).status).toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([{ platforms: [] }, { text: "x".repeat(3001) }])("allows an edit requiring review to become an incomplete draft (%j)", async (changes) => {
+    const editor = await join("Edie", "editor");
+    const { id } = (await call(editor.session, "/drafts", { text: "Approved", platforms: ["linkedin"] })).body;
+    await approve(adminToken, (await call(editor.session, `/posts/${id}/submit`, {})).body);
+    await call(editor.session, "/schedule", { id, platforms: ["linkedin"], scheduledFor: tomorrow() });
+    const edited = await call(editor.session, `/drafts/${id}`, changes);
+    expect(edited).toMatchObject({ status: 200, body: { status: "draft", ...changes } });
+    expect(edited.body.approval).toBeUndefined();
+  });
+
+  it("distinguishes audit actors after a removed member's name is reused", async () => {
+    const original = await join("Edie", "editor");
+    const { id } = (await call(original.session, "/drafts", { text: "Mine", platforms: ["linkedin"] })).body;
+    await call(adminToken, `/members/${original.id}/remove`, {});
+    const replacement = await join("Edie", "editor");
+    await call(replacement.session, `/drafts/${id}`, { text: "Changed" });
+    const events = (await call(adminToken, `/posts/${id}/events`)).body;
+    expect(events).toMatchObject([
+      { actor: "Edie", actorId: original.id, action: "created" },
+      { actor: "Edie", actorId: replacement.id, action: "edited" },
+    ]);
+    expect(events[0].actorId).not.toBe(events[1].actorId);
   });
 
   it("lets a post queued before approvals were on be reviewed and rescheduled", async () => {
@@ -317,4 +360,40 @@ it("requires approval from a lone admin when REQUIRE_APPROVAL is set", async () 
   expect((await app.inject({ method: "POST", url: "/publish", payload: { text: "Hi", platforms: ["linkedin"] } })).statusCode).toBe(403);
   expect((await app.inject({ method: "POST", url: "/members", payload: { name: "Edie", role: "editor" } })).statusCode).toBe(400);
   await app.close();
+});
+
+it("keeps memory bulk creation and membership activation in one policy order", async () => {
+  const accounts = createMemoryAccountRepository();
+  const posts = createMemoryPostRepository();
+  let release = () => {};
+  let ready = () => {};
+  const held = new Promise<void>((resolve) => { ready = resolve; });
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  const createMany = posts.createMany.bind(posts);
+  vi.spyOn(posts, "createMany").mockImplementation(async (...args) => {
+    ready();
+    await hold;
+    return createMany(...args);
+  });
+  const app = await buildApp({ config: loadConfig({ MOCK_MODE: "true", ADMIN_TOKEN: adminToken }), accounts, posts, publisher: createPublisher(accounts, { mockMode: true }) });
+  const headers = { authorization: ["Bearer", adminToken].join(" ") };
+  const importing = app.inject({ method: "POST", url: "/schedule/bulk", headers, payload: { csv: "text,platforms,scheduled_for\nBefore,linkedin,2099-01-01T10:00:00Z" } }).then((response) => response);
+  await held;
+  let added = false;
+  const adding = app.inject({ method: "POST", url: "/members", headers, payload: { name: "Rae", role: "reviewer" } })
+    .then((response) => { added = true; return response; });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(added).toBe(false);
+  } finally {
+    release();
+  }
+  try {
+    expect((await importing).json()).toMatchObject({ requiresApproval: false, created: [{ status: "scheduled" }] });
+    expect((await adding).statusCode).toBe(201);
+    const after = await app.inject({ method: "POST", url: "/schedule/bulk", headers, payload: { csv: "text,platforms,scheduled_for\nAfter,linkedin,2099-01-01T10:00:00Z" } });
+    expect(after.json()).toMatchObject({ requiresApproval: true, created: [{ status: "draft", approval: { status: "pending" } }] });
+  } finally {
+    await app.close();
+  }
 });

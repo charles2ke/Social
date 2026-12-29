@@ -213,11 +213,13 @@ export default function Dashboard() {
   };
 
   /** Saves the content without queueing it; "Schedule for later" becomes a draft's planned time. */
-  const store = async (content: Content): Promise<StoredPost> => {
+  const store = async (content: Content, activeSession: number): Promise<StoredPost> => {
     const date = later && scheduledFor ? new Date(scheduledFor) : undefined;
     const planned = date && !Number.isNaN(date.getTime()) ? date.toISOString() : undefined;
     if (!post) {
       const created = await callApi<StoredPost>("/drafts", { body: content });
+      if (session.current !== activeSession) return created;
+      track(created);
       return planned ? callApi<StoredPost>(`/drafts/${encodeURIComponent(created.id)}`, { body: { scheduledFor: planned } }) : created;
     }
     // A failed post keeps the time it was tried at unless a new one is picked. So does a queued post whose
@@ -233,7 +235,7 @@ export default function Dashboard() {
     const activeSession = session.current;
     setBusy("saving"); setResults([]); setStatus({ message: "Saving…", tone: "info" });
     try {
-      const saved = await store(content);
+      const saved = await store(content, activeSession);
       if (session.current !== activeSession) return;
       track(saved);
       setStatus({ message: post ? "Changes saved." : "Draft saved.", tone: "success", postsLink: true });
@@ -263,7 +265,7 @@ export default function Dashboard() {
     setBusy(action); setResults([]); setStatus({ message: { submitting: "Submitting…", scheduling: "Scheduling…", publishing: "Publishing…" }[action], tone: "info" });
     try {
       if (needsApproval) {
-        const saved = await store(content);
+        const saved = await store(content, activeSession);
         if (session.current !== activeSession) return;
         track(saved);
         const submitted = saved.approval?.status === "pending" ? saved : await callApi<StoredPost>(`/posts/${encodeURIComponent(saved.id)}/submit`, { method: "POST" });

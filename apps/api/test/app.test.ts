@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { PostDraft } from "@social/core";
+import { adapters, type PostDraft } from "@social/core";
 import { type AccountRepository, createMemoryAccountRepository } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
@@ -188,6 +188,35 @@ describe("per-platform text", () => {
 });
 
 describe("accounts", () => {
+  it("stores the Facebook Page token from OAuth without exposing it in the callback response", async () => {
+    const accounts = createMemoryAccountRepository();
+    const exchange = vi.spyOn(adapters.facebook, "exchangeCode").mockResolvedValue({ accessToken: "user-token" });
+    const profile = vi.spyOn(adapters.facebook, "getProfile").mockResolvedValue({
+      id: "page-1",
+      name: "Test Page",
+      accessToken: "page-token",
+    });
+    const app = await setup({ accounts, env: { MOCK_MODE: "true", ADMIN_TOKEN: adminToken } });
+    try {
+      const { url } = (await app.inject({ url: "/api/oauth/facebook/start", headers: { ...auth, accept: "application/json" } })).json();
+      const callback = await app.inject({ url });
+      expect(callback.statusCode).toBe(200);
+      expect(callback.json()).toMatchObject({ platform: "facebook", externalId: "page-1" });
+      expect(callback.body).not.toContain("page-token");
+      expect(callback.body).not.toContain("user-token");
+      expect(exchange).toHaveBeenCalledWith("mock-authorization-code");
+      expect(profile).toHaveBeenCalledWith({ accessToken: "user-token" });
+      expect((await accounts.readToken(callback.json().id))?.token).toMatchObject({
+        accessToken: "page-token",
+        externalId: "page-1",
+      });
+    } finally {
+      exchange.mockRestore();
+      profile.mockRestore();
+      await app.close();
+    }
+  });
+
   it("connects through OAuth, returns to the dashboard, and disconnects", async () => {
     const app = await setup();
     const start = await app.inject({ url: `/api/oauth/linkedin/start?returnTo=${encodeURIComponent(`${dashboard}/setup`)}`, headers: { ...auth, accept: "application/json" } });

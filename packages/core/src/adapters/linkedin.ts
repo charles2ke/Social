@@ -10,6 +10,17 @@ type RegisteredUpload = {
   value?: { asset?: string; uploadMechanism?: { [UPLOAD_MECHANISM]?: { uploadUrl?: string; headers?: Record<string, string> } } };
 };
 
+type AssetStatus = {
+  status?: string;
+  value?: { status?: string; recipes?: { status?: string }[] };
+  recipes?: { status?: string }[];
+};
+
+const READY_STATUSES = new Set(["AVAILABLE"]);
+const FAILED_STATUSES = new Set(["FAILED", "PROCESSING_FAILED", "CLIENT_ERROR", "ERROR"]);
+const ASYNC_STATUS_ATTEMPTS = 10;
+const ASYNC_STATUS_DELAY_MS = 500;
+
 const uploadableType: Record<MediaKind, RegExp> = {
   image: /^(image\/|application\/octet-stream|binary\/octet-stream)/i,
   video: /^(video\/|application\/octet-stream|binary\/octet-stream)/i,
@@ -46,6 +57,7 @@ async function uploadAsset(ctx: AdapterContext, owner: string, kind: MediaKind, 
         recipes: [`urn:li:digitalmediaRecipe:feedshare-${kind}`],
         owner,
         serviceRelationships: [{ relationshipType: "OWNER", identifier: "urn:li:userGeneratedContent" }],
+        ...(kind === "image" ? { supportedUploadMechanism: ["SYNCHRONOUS_UPLOAD"] } : {}),
       },
     }),
   });
@@ -65,6 +77,32 @@ async function uploadAsset(ctx: AdapterContext, owner: string, kind: MediaKind, 
   });
   if (!response.ok) throw new PlatformApiError("linkedin", response.status, await response.text());
   return asset;
+}
+
+function assetStatuses(status: AssetStatus): string[] {
+  const statuses = [
+    ...(status.status ? [status.status] : []),
+    ...(status.value?.status ? [status.value.status] : []),
+    ...(status.recipes?.map((recipe) => recipe.status ?? "") ?? []),
+    ...(status.value?.recipes?.map((recipe) => recipe.status ?? "") ?? []),
+  ];
+  return statuses.map((value) => value.toUpperCase());
+}
+
+/** Video recipes are asynchronous. Poll at a bounded cadence and never share a failed asset. */
+async function waitForAsset(ctx: AdapterContext, asset: string): Promise<void> {
+  for (let attempt = 0; attempt < ASYNC_STATUS_ATTEMPTS; attempt++) {
+    const status = await ctx.request<AssetStatus>(`${API}/v2/assets/${encodeURIComponent(asset)}?fields=status,recipes`);
+    const statuses = assetStatuses(status);
+    if (statuses.some((value) => FAILED_STATUSES.has(value))) {
+      throw new Error(`LinkedIn media asset ${asset} failed processing (${statuses.join(", ")})`);
+    }
+    if (statuses.length && statuses.every((value) => READY_STATUSES.has(value))) return;
+    if (attempt + 1 < ASYNC_STATUS_ATTEMPTS) {
+      await new Promise((resolve) => setTimeout(resolve, ASYNC_STATUS_DELAY_MS));
+    }
+  }
+  throw new Error(`LinkedIn media asset ${asset} did not become ready after bounded processing checks`);
 }
 
 /** LinkedIn member posting via UGC Posts; analytics is limited to social actions. */
@@ -92,6 +130,7 @@ export const linkedinSpec: PlatformSpec = {
     const assets: Record<string, unknown>[] = [];
     for (const [index, { kind, altText }] of post.media.entries()) {
       const media = await uploadAsset(ctx, author, kind, files[index]!);
+      if (kind === "video") await waitForAsset(ctx, media);
       assets.push({ status: "READY", media, ...(altText ? { description: { text: altText } } : {}) });
     }
     const created = await ctx.request<{ id: string }>(`${API}/v2/ugcPosts`, {

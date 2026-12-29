@@ -17,7 +17,7 @@ import {
   type PlatformOverrides,
   type PostDraft,
 } from "@social/core";
-import type { AccountRepository } from "./accounts.js";
+import { authorizedToken, type AccountRepository } from "./accounts.js";
 import { captureSnapshots, createMemoryAnalyticsRepository, snapshotsCsv, type AnalyticsRepository, type CaptureResult, type SnapshotFilter } from "./analytics.js";
 import { createSessions, presentedCredential, secretsMatch } from "./auth.js";
 import { parseImport } from "./bulk-import.js";
@@ -45,7 +45,7 @@ declare module "fastify" {
   }
 }
 
-type Principal = { role: "admin" | MemberRole; name: string };
+type Principal = { id?: string; role: "admin" | MemberRole; name: string };
 const admin: Principal = { role: "admin", name: "Admin" };
 const adminOnly = { roles: [] } as const;
 
@@ -133,10 +133,11 @@ function snapshotFilter(query: Record<string, unknown>, now = Date.now()): Snaps
   if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) return new Error("from and to must be ISO 8601 date-times");
   if (from > to) return new Error("from must be before to");
   if (to.getTime() - from.getTime() > 366 * DAY_MS) return new Error("The range can be at most 366 days");
-  const { platform, postId } = query;
+  const { platform, postId, includeBaseline } = query;
   if (platform !== undefined && !isPlatform(platform)) return new Error("Unknown platform");
   if (postId !== undefined && (typeof postId !== "string" || !isPostId(postId))) return new Error("Invalid post id");
-  return { from, to, ...(platform ? { platform } : {}), ...(postId ? { postId } : {}) };
+  if (includeBaseline !== undefined && includeBaseline !== "true" && includeBaseline !== "false") return new Error("includeBaseline must be true or false");
+  return { from, to, ...(platform ? { platform } : {}), ...(postId ? { postId } : {}), ...(includeBaseline === "true" ? { includeBaseline: true } : {}) };
 }
 
 /** Errors with a message meant for the user, and the status they map to. */
@@ -187,8 +188,23 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     config.requireApproval || (request.principal ?? admin).role !== "admin" || (await members.list()).length > 0;
   const contextOf = async (request: FastifyRequest): Promise<ActionContext> => ({
     actor: (request.principal ?? admin).name,
+    actorId: request.principal?.id ?? "admin",
     requireApproval: await approvalRequired(request),
   });
+  // Memory repositories have no database transaction. Serialize their policy
+  // read and bulk creation with membership writes in this API instance too.
+  let membershipPolicy = Promise.resolve();
+  const withMembershipPolicy = async <T>(work: () => Promise<T>): Promise<T> => {
+    const previous = membershipPolicy;
+    let release = () => {};
+    membershipPolicy = new Promise<void>((resolve) => { release = resolve; });
+    await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  };
 
   /**
    * Where the browser may be sent after connecting an account: a dashboard
@@ -328,11 +344,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     // These names would make a member's entries in the audit trail look like someone else's.
     if (/^(admin|system)$/i.test(name)) return reply.code(400).send({ error: `"${name}" is reserved` });
     if (!memberRoles.includes(role as MemberRole)) return reply.code(400).send({ error: `role must be one of: ${memberRoles.join(", ")}` });
-    const added = await members.add({ name, role: role as MemberRole });
+    const added = await withMembershipPolicy(() => members.add({ name, role: role as MemberRole }));
     return added ? reply.code(201).send(added) : reply.code(409).send({ error: `A team member named "${name}" already exists` });
   });
   app.post<{ Params: { id: string } }>("/members/:id/remove", { config: adminOnly }, async (request, reply) => {
-    const removed = isPostId(request.params.id) ? await members.remove(request.params.id) : undefined;
+    const removed = isPostId(request.params.id) ? await withMembershipPolicy(() => members.remove(request.params.id)) : undefined;
     return removed ? { removed } : reply.code(404).send({ error: "Team member not found" });
   });
 
@@ -418,10 +434,13 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     if (dryRun !== undefined && typeof dryRun !== "boolean") return reply.code(400).send({ error: "dryRun must be true or false" });
     const { posts: rows, errors } = parseImport(csv);
     if (errors.length) return reply.code(400).send({ error: `Nothing was imported: ${errors.length} problem(s) in the file`, errors });
-    const context = await contextOf(request);
-    if (dryRun) return { valid: rows.length, requiresApproval: context.requireApproval };
-    const created = await posts.createMany(rows, context);
-    return reply.code(201).send({ created, requiresApproval: context.requireApproval });
+    return withMembershipPolicy(async () => {
+      const context = await contextOf(request);
+      if (dryRun) return { valid: rows.length, requiresApproval: context.requireApproval };
+      const created = await posts.createMany(rows, context);
+      const requiresApproval = context.requireApproval || created.some((post) => post.approval?.status === "pending");
+      return reply.code(201).send({ created, requiresApproval });
+    });
   });
 
   app.get<{ Querystring: { status?: string } }>("/posts", async (request, reply) => {
@@ -470,16 +489,17 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     }
     return result.post;
   });
-  /** `submittedAt` is the `approval.at` of the submission being decided, so content that changed meanwhile is never approved unseen. */
+  /** Both the immutable submission identity and its displayed timestamp must match the pending review. */
   app.post<{ Params: { id: string } }>("/posts/:id/review", { config: { roles: ["reviewer"] } }, async (request, reply) => {
     if (!isPostId(request.params.id)) return reply.code(400).send({ error: "Invalid post id" });
-    const { decision, submittedAt, note } = asBody(request.body);
+    const { decision, submissionId, submittedAt, note } = asBody(request.body);
     if (decision !== "approve" && decision !== "reject") return reply.code(400).send({ error: 'decision must be "approve" or "reject"' });
+    if (typeof submissionId !== "string" || !submissionId || submissionId.length > 128) return reply.code(400).send({ error: "submissionId must identify the submission you reviewed" });
     const submitted = new Date(typeof submittedAt === "string" ? submittedAt : "");
     if (Number.isNaN(submitted.getTime())) return reply.code(400).send({ error: "submittedAt must be the approval.at of the submission you reviewed" });
     if (note !== undefined && (typeof note !== "string" || note.length > 1000)) return reply.code(400).send({ error: "note must be a string of at most 1000 characters" });
     const trimmed = note?.trim();
-    const result = await posts.review(request.params.id, { approve: decision === "approve", submittedAt: submitted, ...(trimmed ? { note: trimmed } : {}) }, await contextOf(request));
+    const result = await posts.review(request.params.id, { approve: decision === "approve", submissionId, submittedAt: submitted, ...(trimmed ? { note: trimmed } : {}) }, await contextOf(request));
     if (!result) return reply.code(404).send({ error: "Post not found" });
     if (!result.ok) return reply.code(409).send({ error: "This submission is no longer awaiting approval — reload to see the current content", post: result.post });
     return result.post;
@@ -533,7 +553,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
         const adapter = adapters[platform];
         const token = await adapter.exchangeCode(code);
         const profile = await adapter.getProfile(token);
-        const account = await accounts.connect(platform, profile, { ...token, externalId: token.externalId ?? profile.id });
+        const account = await accounts.connect(platform, profile, {
+          ...token,
+          accessToken: profile.accessToken ?? token.accessToken,
+          externalId: token.externalId ?? profile.id,
+        });
         return finish({ connected: platform }, 200, account);
       } catch (caught) {
         const known = knownErrorStatus(caught);
@@ -601,8 +625,15 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       posts,
       analytics,
       minAgeMs,
-      fetchMetrics: async (platform, platformPostId) => adapters[platform].getAnalytics(await publisher.tokenFor(platform), { platformPostId }),
-      accountIdFor: postPublisher.accountIdFor,
+      fetchMetrics: async (platform, platformPostId, accountId) => {
+        const account = accountId ? await accounts.get(accountId) : undefined;
+        if (accountId && (!account || account.platform !== platform)) return undefined;
+        if (!account && !config.mockMode) return undefined;
+        const token = account
+          ? await authorizedToken(accounts, account, (stored) => adapters[platform].refreshToken(stored))
+          : { accessToken: "mock", externalId: `mock-${platform}` };
+        return adapters[platform].getAnalytics(token, { platformPostId });
+      },
     }).finally(() => {
       capture = undefined;
     }));
@@ -620,7 +651,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     app.addHook("onClose", async () => clearInterval(timer));
   }
   const history = async (filter: SnapshotFilter) => {
-    const [snapshots, stored] = await Promise.all([analytics.list(filter), posts.list()]);
+    const snapshots = await analytics.list(filter);
+    const stored = await posts.texts([...new Set(snapshots.map(({ postId }) => postId))]);
     const texts = new Map(stored.map((post) => [post.id, post.text]));
     return snapshots.map((snapshot) => ({ ...snapshot, text: (texts.get(snapshot.postId) ?? "").slice(0, 200) }));
   };

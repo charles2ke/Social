@@ -3,11 +3,11 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useViewer } from "../components/viewer";
 import { PlatformIcon, RefreshIcon } from "../icons";
 import { platformMeta, publishablePlatformIds } from "../platforms";
-import { ApiError, callApi, downloadFile, errorMessage, formatDate, type StoredPost } from "../posts";
+import { ApiError, callApi, downloadFile, errorMessage, formatDate } from "../posts";
 
 const metrics = ["impressions", "engagements", "likes", "comments"] as const;
 type Metric = (typeof metrics)[number];
-type Snapshot = { postId: string; platform: string; externalPostId: string; metrics: Partial<Record<Metric, number>>; capturedAt: string };
+type Snapshot = { postId: string; platform: string; externalPostId: string; text?: string; metrics: Partial<Record<Metric, number>>; capturedAt: string };
 type Point = { day: number; value: number };
 type Notice = { message: string; tone: "success" | "error" };
 
@@ -21,15 +21,24 @@ const seriesKey = (snapshot: Snapshot) => `${snapshot.platform} ${snapshot.postI
  * without a snapshot that day counts with its latest earlier one, so a total
  * does not dip just because a post is no longer measured.
  */
-function totalsPerDay(snapshots: Snapshot[], metric: Metric): Map<string, Point[]> {
+function totalsPerDay(snapshots: Snapshot[], metric: Metric, from: number): Map<string, Point[]> {
   const latest = new Map<string, Map<string, number>>();
   const totals = new Map<string, Point[]>();
-  for (const snapshot of snapshots) {
+  const ordered = [...snapshots].sort((a, b) => Date.parse(a.capturedAt) - Date.parse(b.capturedAt));
+  const runningTotals = new Map<string, number>();
+  const boundary = startOfDay(new Date(from));
+  for (const snapshot of ordered) {
     const value = snapshot.metrics[metric];
     if (value === undefined) continue;
     const posts = latest.get(snapshot.platform) ?? new Map<string, number>();
+    const previous = posts.get(snapshot.postId) ?? 0;
+    runningTotals.set(snapshot.platform, (runningTotals.get(snapshot.platform) ?? 0) + value - previous);
     latest.set(snapshot.platform, posts.set(snapshot.postId, value));
-    const point = { day: startOfDay(new Date(snapshot.capturedAt)), value: [...posts.values()].reduce((sum, item) => sum + item, 0) };
+    if (Date.parse(snapshot.capturedAt) < from) {
+      totals.set(snapshot.platform, [{ day: boundary, value: runningTotals.get(snapshot.platform) ?? 0 }]);
+      continue;
+    }
+    const point = { day: startOfDay(new Date(snapshot.capturedAt)), value: runningTotals.get(snapshot.platform) ?? 0 };
     const points = totals.get(snapshot.platform) ?? [];
     if (points.at(-1)?.day === point.day) points.pop();
     points.push(point);
@@ -89,24 +98,19 @@ export default function AnalyticsPage() {
   const [platform, setPlatform] = useState("");
   const [metric, setMetric] = useState<Metric>("impressions");
   const [snapshots, setSnapshots] = useState<Snapshot[] | undefined>(undefined);
-  const [texts, setTexts] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | undefined>(undefined);
 
+  const from = useMemo(() => new Date(Date.now() - days * DAY_MS).toISOString(), [days]);
   const query = useCallback(
-    () => new URLSearchParams({ from: new Date(Date.now() - days * DAY_MS).toISOString(), ...(platform ? { platform } : {}) }).toString(),
-    [days, platform],
+    (includeBaseline = false) => new URLSearchParams({ from, ...(includeBaseline ? { includeBaseline: "true" } : {}), ...(platform ? { platform } : {}) }).toString(),
+    [from, platform],
   );
 
   const load = useCallback(
     async (signal?: AbortSignal) => {
       try {
-        const [history, posts] = await Promise.all([
-          callApi<Snapshot[]>(`/analytics/snapshots?${query()}`, { signal }),
-          callApi<StoredPost[]>("/posts", { signal }),
-        ]);
-        setSnapshots(history);
-        setTexts(Object.fromEntries(posts.map((post) => [post.id, post.text])));
+        setSnapshots(await callApi<Snapshot[]>(`/analytics/snapshots?${query(true)}`, { signal }));
       } catch (error) {
         if (!signal?.aborted && !(error instanceof ApiError && error.status === 401)) setNotice({ message: errorMessage(error), tone: "error" });
       }
@@ -120,11 +124,13 @@ export default function AnalyticsPage() {
     return () => controller.abort();
   }, [load]);
 
-  const series = useMemo(() => totalsPerDay(snapshots ?? [], metric), [snapshots, metric]);
+  const fromTime = Date.parse(from);
+  const visibleSnapshots = useMemo(() => (snapshots ?? []).filter((snapshot) => Date.parse(snapshot.capturedAt) >= fromTime), [snapshots, fromTime]);
+  const series = useMemo(() => totalsPerDay(snapshots ?? [], metric, fromTime), [snapshots, metric, fromTime]);
   const latest = useMemo(() => {
-    const byPost = new Map((snapshots ?? []).map((snapshot) => [seriesKey(snapshot), snapshot]));
+    const byPost = new Map(visibleSnapshots.map((snapshot) => [seriesKey(snapshot), snapshot]));
     return [...byPost.values()].sort((a, b) => (b.metrics[metric] ?? -1) - (a.metrics[metric] ?? -1));
-  }, [snapshots, metric]);
+  }, [visibleSnapshots, metric]);
 
   const run = async (action: () => Promise<Notice | undefined>) => {
     setBusy(true);
@@ -213,7 +219,7 @@ export default function AnalyticsPage() {
 
       {snapshots === undefined ? (
         notice ? null : <p className="card text-sm text-ink-muted">Loading analytics…</p>
-      ) : snapshots.length === 0 ? (
+      ) : visibleSnapshots.length === 0 && series.size === 0 ? (
         <p className="card text-center text-sm text-ink-muted">No snapshots in this period yet. They appear once posts are published and measured.</p>
       ) : (
         <>
@@ -250,7 +256,7 @@ export default function AnalyticsPage() {
               <tbody>
                 {latest.map((snapshot) => (
                   <tr key={seriesKey(snapshot)} className="border-t border-edge">
-                    <td className="max-w-48 truncate p-2">{texts[snapshot.postId] || "—"}</td>
+                    <td className="max-w-48 truncate p-2">{snapshot.text || "—"}</td>
                     <td className="p-2">{platformMeta(snapshot.platform).label}</td>
                     {metrics.map((item) => (
                       <td key={item} className="p-2 text-right tabular-nums">

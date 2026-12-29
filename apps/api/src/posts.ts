@@ -10,19 +10,28 @@ export type PostStatus = "draft" | "scheduled" | "publishing" | "published" | "f
 export type ApprovalStatus = "pending" | "approved" | "rejected";
 export type Approval = {
   status: ApprovalStatus;
+  submissionId: string;
   /** Who submitted the content (pending) or decided on it. */
   by: string;
-  /** Identifies the submission: a decision must name the `at` it was made on. */
+  /** When the submission or decision was made; identity is `submissionId`. */
   at: string;
   note?: string;
 };
 
 export type PostEventAction = "created" | "edited" | "submitted" | "approved" | "rejected" | "scheduled" | "publish_requested" | "cancelled";
 /** One entry of a post's audit trail. */
-export type PostEvent = { actor: string; action: PostEventAction; detail?: string; createdAt: string };
+export type PostEvent = { actor: string; actorId?: string; action: PostEventAction; detail?: string; createdAt: string };
 
 /** Who is making a change, and whether content must be approved before it is queued or published. */
-export type ActionContext = { actor: string; requireApproval: boolean };
+export type ActionContext = { actor: string; actorId?: string; requireApproval: boolean };
+
+export type AnalyticsAttempt = {
+  postId: string;
+  platform: PlatformId;
+  externalPostId: string;
+  accountId?: string;
+  completedAt: string;
+};
 
 export type StoredPost = {
   id: string;
@@ -38,7 +47,7 @@ export type StoredPost = {
   lastError?: string;
   /** Absent until the current content is submitted for approval; any content change clears it. */
   approval?: Approval;
-  attempts?: { platform: PlatformId; status: string; externalPostId?: string; error?: string }[];
+  attempts?: { platform: PlatformId; status: string; externalPostId?: string; error?: string; completedAt?: string; accountId?: string }[];
 };
 
 export type PostInput = {
@@ -78,6 +87,10 @@ export type ReviewResult =
 export interface PostRepository {
   /** Newest first. */
   list(status?: PostStatus): Promise<StoredPost[]>;
+  /** Text only, for the posts referenced by an analytics result. */
+  texts(ids: string[]): Promise<{ id: string; text: string }[]>;
+  /** Successful platform attempts completed on or after `since`. */
+  analyticsAttempts(since: Date): Promise<AnalyticsAttempt[]>;
   get(id: string): Promise<StoredPost | undefined>;
   create(input: PostInput, context?: ActionContext): Promise<StoredPost>;
   /**
@@ -114,12 +127,12 @@ export interface PostRepository {
    */
   submit(id: string, context?: ActionContext): Promise<ReviewResult | undefined>;
   /**
-   * Approves or rejects the pending submission made at `submittedAt`. Naming the
+   * Approves or rejects the pending `submissionId` made at `submittedAt`. Naming the
    * submission means content that was edited and resubmitted while the
    * reviewer was reading is never approved unseen. Rejecting a scheduled post
    * takes it out of the queue.
    */
-  review(id: string, decision: { approve: boolean; submittedAt: Date; note?: string }, context?: ActionContext): Promise<ReviewResult | undefined>;
+  review(id: string, decision: { approve: boolean; submissionId: string; submittedAt: Date; note?: string }, context?: ActionContext): Promise<ReviewResult | undefined>;
   /** The post's audit trail, oldest first; undefined when the post does not exist. */
   events(id: string): Promise<PostEvent[] | undefined>;
 }
@@ -183,13 +196,14 @@ function assertApproved(post: Pick<StoredPost, "approval">, context: ActionConte
 
 /** The actor recorded when a caller passes no context. */
 const actorOf = (context: ActionContext | undefined) => context?.actor ?? "system";
+const actorIdOf = (context: ActionContext | undefined) => context?.actorId ?? "system";
 /**
  * Submitting is for content that is not live or already under review. That
  * includes queued posts, which may predate approvals being switched on.
  */
 const canSubmit = (post: StoredPost) => editable.has(post.status) && (!post.approval || post.approval.status === "rejected");
-const canReview = (post: StoredPost, submittedAt: Date) =>
-  editable.has(post.status) && post.approval?.status === "pending" && post.approval.at === submittedAt.toISOString();
+const canReview = (post: StoredPost, submissionId: string, submittedAt: Date) =>
+  editable.has(post.status) && post.approval?.status === "pending" && post.approval.submissionId === submissionId && post.approval.at === submittedAt.toISOString();
 /** A queued post must leave the queue when its content changes, or when it is retimed without being approved. */
 const mustUnschedule = (before: StoredPost, after: StoredPost, scheduledFor: Date | null | undefined, context: ActionContext | undefined) =>
   Boolean(context?.requireApproval) &&
@@ -224,7 +238,7 @@ export function createMemoryPostRepository(): PostRepository {
   const posts = new Map<string, StoredPost>();
   const trail = new Map<string, PostEvent[]>();
   const record = (id: string, context: ActionContext | undefined, action: PostEventAction, detail?: string) => {
-    trail.set(id, [...(trail.get(id) ?? []), { actor: actorOf(context), action, ...(detail ? { detail } : {}), createdAt: new Date().toISOString() }]);
+    trail.set(id, [...(trail.get(id) ?? []), { actor: actorOf(context), actorId: actorIdOf(context), action, ...(detail ? { detail } : {}), createdAt: new Date().toISOString() }]);
   };
   const put = (post: StoredPost) => {
     posts.set(post.id, post);
@@ -247,6 +261,19 @@ export function createMemoryPostRepository(): PostRepository {
     async get(id) {
       return posts.get(id);
     },
+    async texts(ids) {
+      return [...new Set(ids)].flatMap((id) => {
+        const post = posts.get(id);
+        return post ? [{ id, text: post.text }] : [];
+      });
+    },
+    async analyticsAttempts(since) {
+      return [...posts.values()].flatMap((post) => (post.attempts ?? []).flatMap((attempt) =>
+        attempt.status === "success" && attempt.externalPostId && attempt.completedAt && Date.parse(attempt.completedAt) >= since.getTime()
+          ? [{ postId: post.id, platform: attempt.platform, externalPostId: attempt.externalPostId, completedAt: attempt.completedAt, ...(attempt.accountId ? { accountId: attempt.accountId } : {}) }]
+          : [],
+      ));
+    },
     async create(input, context) {
       const post = build(input);
       if (post.status === "scheduled") {
@@ -262,7 +289,7 @@ export function createMemoryPostRepository(): PostRepository {
         const post = build(input);
         validatePublishable(post);
         return context?.requireApproval
-          ? { ...post, status: "draft", approval: { status: "pending", by: actorOf(context), at: new Date().toISOString() } }
+          ? { ...post, status: "draft", approval: { status: "pending", submissionId: randomUUID(), by: actorOf(context), at: new Date().toISOString() } }
           : post;
       });
       for (const post of built) {
@@ -279,8 +306,8 @@ export function createMemoryPostRepository(): PostRepository {
       if (!editable.has(post.status)) return post;
       const scheduledFor = plannedTime(post, changes.scheduledFor);
       const updated = { ...withChanges(post, changes), ...(scheduledFor !== undefined ? { scheduledFor: scheduledFor?.toISOString() } : {}) };
-      if (updated.status === "scheduled") validatePublishable(updated);
       const unschedule = mustUnschedule(post, updated, scheduledFor, context);
+      if (updated.status === "scheduled" && !unschedule) validatePublishable(updated);
       assertTimed(post, unschedule, scheduledFor);
       if (unschedule) updated.status = "draft";
       record(id, context, "edited", editDetail(unschedule, scheduledFor));
@@ -309,12 +336,12 @@ export function createMemoryPostRepository(): PostRepository {
       if (!canSubmit(post)) return { ok: false, post };
       validatePublishable(post);
       record(id, context, "submitted");
-      return { ok: true, post: put({ ...post, approval: { status: "pending", by: actorOf(context), at: new Date().toISOString() } }) };
+      return { ok: true, post: put({ ...post, approval: { status: "pending", submissionId: randomUUID(), by: actorOf(context), at: new Date().toISOString() } }) };
     },
-    async review(id, { approve, submittedAt, note }, context) {
+    async review(id, { approve, submissionId, submittedAt, note }, context) {
       const post = posts.get(id);
       if (!post) return undefined;
-      if (!canReview(post, submittedAt)) return { ok: false, post };
+      if (!canReview(post, submissionId, submittedAt)) return { ok: false, post };
       const status = approve ? "approved" : "rejected";
       record(id, context, status, note);
       return {
@@ -322,7 +349,7 @@ export function createMemoryPostRepository(): PostRepository {
         post: put({
           ...post,
           ...(!approve && post.status === "scheduled" ? { status: "draft" as const } : {}),
-          approval: { status, by: actorOf(context), at: new Date().toISOString(), ...(note ? { note } : {}) },
+          approval: { status, submissionId, by: actorOf(context), at: new Date().toISOString(), ...(note ? { note } : {}) },
         }),
       };
     },
@@ -345,8 +372,9 @@ export function createMemoryPostRepository(): PostRepository {
       for (const platform of claimed.platforms) {
         if (attempts.get(platform)?.status === "success") continue;
         try {
-          const result = await publisher.publish(platform, draftOf(claimed));
-          attempts.set(platform, { platform, status: "success", externalPostId: result.platformPostId });
+          const accountId = await publisher.accountIdFor?.(platform);
+          const result = await publisher.publish(platform, draftOf(claimed), accountId ?? null);
+          attempts.set(platform, { platform, status: "success", externalPostId: result.platformPostId, completedAt: new Date().toISOString(), ...(accountId ? { accountId } : {}) });
           results.push({ platform, status: "published", platformPostId: result.platformPostId, ...(result.url ? { url: result.url } : {}) });
         } catch (error) {
           const message = redactSecrets(error instanceof Error ? error.message : "Publishing failed");
@@ -366,7 +394,7 @@ export function createMemoryPostRepository(): PostRepository {
 type PrismaModule = typeof import("@social/db");
 type PrismaClient = ReturnType<PrismaModule["getPrismaClient"]>;
 type PostRow = Awaited<ReturnType<PrismaClient["post"]["findFirstOrThrow"]>> & {
-  attempts?: { platform: string; status: string; externalPostId: string | null; error: string | null }[];
+  attempts?: { platform: string; status: string; externalPostId: string | null; error: string | null; accountId: string | null; completedAt: Date | null }[];
 };
 
 const toPlatformEnum = (platform: PlatformId) => platform.toUpperCase() as Uppercase<PlatformId>;
@@ -404,6 +432,7 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
         ? {
             approval: {
               status: row.approvalStatus.toLowerCase() as ApprovalStatus,
+              submissionId: row.approvalSubmissionId!,
               by: row.approvalBy ?? "system",
               at: row.approvalAt.toISOString(),
               ...(row.approvalNote ? { note: row.approvalNote } : {}),
@@ -417,6 +446,8 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
               status: attempt.status.toLowerCase(),
               ...(attempt.externalPostId ? { externalPostId: attempt.externalPostId } : {}),
               ...(attempt.error ? { error: attempt.error } : {}),
+              ...(attempt.accountId ? { accountId: attempt.accountId } : {}),
+              ...(attempt.completedAt ? { completedAt: attempt.completedAt.toISOString() } : {}),
             })),
           }
         : {}),
@@ -438,8 +469,8 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
   });
   /** Clears a stored approval that `after` no longer carries. */
   const approvalReset = (before: StoredPost, after: StoredPost) =>
-    before.approval && !after.approval ? { approvalStatus: "NONE" as const, approvalBy: null, approvalAt: null, approvalNote: null } : {};
-  const event = (context: ActionContext | undefined, action: PostEventAction, detail?: string) => ({ actor: actorOf(context), action, detail: detail ?? null });
+    before.approval && !after.approval ? { approvalStatus: "NONE" as const, approvalBy: null, approvalAt: null, approvalNote: null, approvalSubmissionId: null } : {};
+  const event = (context: ActionContext | undefined, action: PostEventAction, detail?: string) => ({ actor: actorOf(context), actorId: actorIdOf(context), action, detail: detail ?? null });
   const createData = (input: PostInput) => ({
     content: input.text,
     mediaUrls: (input.media ?? []) as unknown as object,
@@ -448,7 +479,7 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
     scheduledFor: input.scheduledFor ?? null,
   });
   const pending = (context: ActionContext | undefined) =>
-    ({ approvalStatus: "PENDING", approvalBy: actorOf(context), approvalAt: new Date(), approvalNote: null }) as const;
+    ({ approvalStatus: "PENDING", approvalSubmissionId: randomUUID(), approvalBy: actorOf(context), approvalAt: new Date(), approvalNote: null }) as const;
 
   return {
     async list(status) {
@@ -462,6 +493,24 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
     async get(id) {
       const row = await find(id);
       return row ? toPost(row) : undefined;
+    },
+    async texts(ids) {
+      if (!ids.length) return [];
+      const rows = await prisma.post.findMany({ where: { id: { in: ids } }, select: { id: true, content: true } });
+      return rows.map(({ id, content }) => ({ id, text: content }));
+    },
+    async analyticsAttempts(since) {
+      const rows = await prisma.platformPublishAttempt.findMany({
+        where: { status: "SUCCESS", completedAt: { gte: since }, externalPostId: { not: null } },
+        select: { postId: true, platform: true, externalPostId: true, accountId: true, completedAt: true },
+      });
+      return rows.map((row) => ({
+        postId: row.postId,
+        platform: toPlatformId(row.platform),
+        externalPostId: row.externalPostId!,
+        completedAt: row.completedAt!.toISOString(),
+        ...(row.accountId ? { accountId: row.accountId } : {}),
+      }));
     },
     async create(input, context) {
       if (input.scheduledFor) {
@@ -480,8 +529,11 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
     },
     async createMany(inputs, context) {
       for (const input of inputs) validatePublishable({ text: input.text, platforms: input.platforms ?? [], platformOverrides: input.platformOverrides });
-      const requireApproval = Boolean(context?.requireApproval);
       return prisma.$transaction(async (tx) => {
+        // Member INSERT/DELETE takes ROW EXCLUSIVE, which conflicts with SHARE.
+        // Keep the policy read and the entire queue creation before or after it.
+        await tx.$executeRaw`LOCK TABLE members IN SHARE MODE`;
+        const requireApproval = Boolean(context?.requireApproval) || (await tx.member.count()) > 0;
         const created: StoredPost[] = [];
         for (const input of inputs) {
           const row = await tx.post.create({
@@ -496,7 +548,7 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
           created.push(toPost(row));
         }
         return created;
-      }, { timeout: 60_000 });
+      }, { isolationLevel: "ReadCommitted", timeout: 60_000 });
     },
     async update(id, changes, context) {
       return withLockedPost(id, async (tx, row) => {
@@ -504,9 +556,9 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
         const post = toPost(row);
         if (!editable.has(post.status)) return post;
         const merged = withChanges(post, changes);
-        if (post.status === "scheduled") validatePublishable(merged);
         const scheduledFor = plannedTime(post, changes.scheduledFor);
         const unschedule = mustUnschedule(post, merged, scheduledFor, context);
+        if (post.status === "scheduled" && !unschedule) validatePublishable(merged);
         assertTimed(post, unschedule, scheduledFor);
         const updated = await tx.post.update({
           where: { id },
@@ -578,11 +630,11 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
         return { ok: true, post: toPost(updated) };
       });
     },
-    async review(id, { approve, submittedAt, note }, context) {
+    async review(id, { approve, submissionId, submittedAt, note }, context) {
       return withLockedPost(id, async (tx, row): Promise<ReviewResult | undefined> => {
         if (!row) return undefined;
         const post = toPost(row);
-        if (!canReview(post, submittedAt)) return { ok: false, post };
+        if (!canReview(post, submissionId, submittedAt)) return { ok: false, post };
         const updated = await tx.post.update({
           where: { id },
           data: {
@@ -600,8 +652,9 @@ export async function createPrismaPostRepository(options: { prisma?: PrismaClien
     },
     async events(id) {
       const row = await prisma.post.findUnique({ where: { id }, select: { events: { orderBy: [{ createdAt: "asc" }, { id: "asc" }] } } });
-      return row?.events.map(({ actor, action, detail, createdAt }) => ({
+      return row?.events.map(({ actor, actorId, action, detail, createdAt }) => ({
         actor,
+        ...(actorId ? { actorId } : {}),
         action: action as PostEventAction,
         ...(detail ? { detail } : {}),
         createdAt: createdAt.toISOString(),

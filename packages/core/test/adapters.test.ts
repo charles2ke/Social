@@ -156,6 +156,7 @@ describe("publishing", () => {
     const result = await linkedin.publish(token, { text: "Pics", media: [{ url: "https://cdn.example/a.png", kind: "image", altText: "Chart" }, { url: "https://cdn.example/b.png", kind: "image" }] });
     expect(calls[0].url).toBe("https://api.linkedin.com/v2/assets?action=registerUpload");
     expect(bodyOf(calls[0]).registerUploadRequest).toMatchObject({ owner: "urn:li:person:acct-1", recipes: ["urn:li:digitalmediaRecipe:feedshare-image"] });
+    expect(bodyOf(calls[0]).registerUploadRequest.supportedUploadMechanism).toEqual(["SYNCHRONOUS_UPLOAD"]);
     expect(calls[1]).toMatchObject({ url: "https://api.linkedin.com/mediaUpload/urn:a", init: { method: "PUT" } });
     expect(new TextDecoder().decode(calls[1].init?.body as Uint8Array)).toBe("https://cdn.example/a.png");
     expect(bodyOf(calls[4]).specificContent["com.linkedin.ugc.ShareContent"]).toMatchObject({
@@ -166,10 +167,65 @@ describe("publishing", () => {
   });
 
   it("uploads a LinkedIn video with the video recipe", async () => {
-    const { calls, doFetch } = stubFetch([registered("urn:v"), { status: 201, body: "" }, { body: { id: "urn:li:share:3" } }]);
+    const { calls, doFetch } = stubFetch([
+      registered("urn:v"),
+      { status: 201, body: "" },
+      { body: { status: "AVAILABLE" } },
+      { body: { id: "urn:li:share:3" } },
+    ]);
     await createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, { text: "Clip", mediaUrls: ["https://cdn.example/a.mp4"] });
     expect(bodyOf(calls[0]).registerUploadRequest.recipes).toEqual(["urn:li:digitalmediaRecipe:feedshare-video"]);
-    expect(bodyOf(calls[2]).specificContent["com.linkedin.ugc.ShareContent"].shareMediaCategory).toBe("VIDEO");
+    expect(calls[2].url).toContain("/v2/assets/");
+    expect(bodyOf(calls[3]).specificContent["com.linkedin.ugc.ShareContent"].shareMediaCategory).toBe("VIDEO");
+  });
+
+  it("does not share a LinkedIn video that fails processing", async () => {
+    const { calls, doFetch } = stubFetch([
+      registered("urn:v"),
+      { status: 201, body: "" },
+      { body: { status: "PROCESSING_FAILED" } },
+    ]);
+    await expect(
+      createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, {
+        text: "Clip",
+        mediaUrls: ["https://cdn.example/a.mp4"],
+      }),
+    ).rejects.toThrow(/failed processing/);
+    expect(calls).toHaveLength(3);
+  });
+
+  it("does not share a LinkedIn video when any recipe has failed", async () => {
+    const { calls, doFetch } = stubFetch([
+      registered("urn:v"),
+      { status: 201, body: "" },
+      { body: { status: "AVAILABLE", recipes: [{ status: "AVAILABLE" }, { status: "FAILED" }] } },
+    ]);
+    await expect(createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, {
+      text: "Clip",
+      mediaUrls: ["https://cdn.example/a.mp4"],
+    })).rejects.toThrow(/failed processing/);
+    expect(calls).toHaveLength(3);
+  });
+
+  it("waits until every LinkedIn video recipe is available", async () => {
+    const { calls, doFetch } = stubFetch([
+      registered("urn:v"),
+      { status: 201, body: "" },
+      { body: { recipes: [{ status: "AVAILABLE" }, { status: "PROCESSING" }] } },
+      { body: { recipes: [{ status: "AVAILABLE" }, { status: "AVAILABLE" }] } },
+      { body: { id: "urn:li:share:3" } },
+    ]);
+    await createAdapters({ env, fetch: doFetch, download: downloadAs("video/mp4") }).linkedin.publish(token, {
+      text: "Clip",
+      mediaUrls: ["https://cdn.example/a.mp4"],
+    });
+    expect(calls.map((call) => call.url)).toEqual([
+      "https://api.linkedin.com/v2/assets?action=registerUpload",
+      "https://api.linkedin.com/mediaUpload/urn:v",
+      "https://api.linkedin.com/v2/assets/urn%3Av?fields=status,recipes",
+      "https://api.linkedin.com/v2/assets/urn%3Av?fields=status,recipes",
+      "https://api.linkedin.com/v2/ugcPosts",
+    ]);
   });
 
   it("never sends the LinkedIn token to another host, or posts after a failed upload", async () => {
@@ -256,18 +312,31 @@ describe("publishing", () => {
 
 describe("connecting an account", () => {
   it("resolves the Facebook Page that publishing targets, not the /me user", async () => {
-    const { calls, doFetch } = stubFetch([{ body: { data: [{ id: "page-1", name: "Test Page" }] } }]);
-    await expect(createAdapters({ env, fetch: doFetch }).facebook.getProfile(token)).resolves.toEqual({ id: "page-1", name: "Test Page" });
-    expect(calls[0].url).toBe("https://graph.facebook.com/v21.0/me/accounts?fields=id,name");
+    const { calls, doFetch } = stubFetch([{ body: { data: [{ id: "page-1", name: "Test Page", access_token: "page-token" }] } }]);
+    await expect(createAdapters({ env, fetch: doFetch }).facebook.getProfile(token)).resolves.toEqual({
+      id: "page-1",
+      name: "Test Page",
+      accessToken: "page-token",
+    });
+    expect(calls[0].url).toBe("https://graph.facebook.com/v21.0/me/accounts?fields=id,name,access_token");
   });
 
   it("selects the configured Facebook Page and reports when it is absent", async () => {
-    const picked = stubFetch([{ body: { data: [{ id: "page-1" }, { id: "page-2", name: "Second" }] } }]);
+    const picked = stubFetch([{ body: { data: [{ id: "page-1", access_token: "page-1-token" }, { id: "page-2", name: "Second", access_token: "page-2-token" }] } }]);
     const withPage = { ...env, FACEBOOK_PAGE_ID: "page-2" };
-    await expect(createAdapters({ env: withPage, fetch: picked.doFetch }).facebook.getProfile(token)).resolves.toEqual({ id: "page-2", name: "Second" });
+    await expect(createAdapters({ env: withPage, fetch: picked.doFetch }).facebook.getProfile(token)).resolves.toEqual({
+      id: "page-2",
+      name: "Second",
+      accessToken: "page-2-token",
+    });
 
     const missing = stubFetch([{ body: { data: [{ id: "page-1" }] } }]);
     await expect(createAdapters({ env: withPage, fetch: missing.doFetch }).facebook.getProfile(token)).rejects.toThrow(/page-2/);
+  });
+
+  it("rejects a Facebook Page when /me/accounts omits its access token", async () => {
+    const { doFetch } = stubFetch([{ body: { data: [{ id: "page-1", name: "Test Page" }] } }]);
+    await expect(createAdapters({ env, fetch: doFetch }).facebook.getProfile(token)).rejects.toThrow(/Page access token/);
   });
 
   it("resolves the linked Instagram Business account id", async () => {

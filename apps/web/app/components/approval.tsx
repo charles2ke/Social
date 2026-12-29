@@ -108,7 +108,7 @@ export function PostHistory({ post }: { post: StoredPost }) {
         <ol className="mt-2 space-y-1" aria-label="History">
           {events.map((event, index) => (
             <li key={index} className="break-words">
-              <time dateTime={event.createdAt}>{formatDate(event.createdAt)}</time> — <span className="font-medium text-ink">{event.actor}</span>{" "}
+              <time dateTime={event.createdAt}>{formatDate(event.createdAt)}</time> — <span title={event.actorId} className="font-medium text-ink">{event.actor}</span>{" "}
               {actionLabels[event.action] ?? event.action}
               {event.detail ? ` (${localTimes(event.detail)})` : ""}
             </li>

@@ -101,7 +101,7 @@ export async function claimPost(
     now?: Date;
     claimTimeoutMs?: number;
     claimToken?: string;
-    data?: Pick<Prisma.PostUpdateManyMutationInput, "content" | "mediaUrls" | "platforms" | "platformOverrides" | "approvalStatus" | "approvalBy" | "approvalAt" | "approvalNote">;
+    data?: Pick<Prisma.PostUpdateManyMutationInput, "content" | "mediaUrls" | "platforms" | "platformOverrides" | "approvalStatus" | "approvalBy" | "approvalAt" | "approvalNote" | "approvalSubmissionId">;
   } = {},
 ): Promise<Post | null> {
   const now = options.now ?? new Date();

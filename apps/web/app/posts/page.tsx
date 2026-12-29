@@ -154,11 +154,18 @@ export default function PostsPage() {
       return { message: submitted.status === "scheduled" ? "Submitted for approval. It stays queued for its current time." : "Submitted for approval.", tone: "success" };
     });
 
-  const review = (post: StoredPost, decision: "approve" | "reject", note: string) =>
+  const review = (post: StoredPost, decision: "approve" | "reject", note: string) => {
+    const approval = post.approval;
+    if (approval?.status !== "pending") return;
     void run(post, async () => {
-      replace(await callApi<StoredPost>(`/posts/${encodeURIComponent(post.id)}/review`, { body: { decision, submittedAt: post.approval?.at, note } }));
+      replace(
+        await callApi<StoredPost>(`/posts/${encodeURIComponent(post.id)}/review`, {
+          body: { decision, submissionId: approval.submissionId, submittedAt: approval.at, note },
+        }),
+      );
       return { message: decision === "approve" ? "Post approved." : "Changes requested.", tone: "success" };
     });
+  };
 
   const schedule = (post: StoredPost, when: string) =>
     void run(post, async () => {

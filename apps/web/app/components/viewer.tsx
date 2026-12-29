@@ -13,6 +13,8 @@ const unknownViewer: Viewer = { name: "Admin", role: "admin", approvalRequired: 
 export const ViewerContext = createContext<ViewerSource>({ viewer: unknownViewer, refresh: async () => undefined });
 export const useViewer = () => useContext(ViewerContext);
 
+const refreshMs = 30_000;
+
 /** Asks the API again whenever someone signs in. */
 export function useViewerSource(state: SessionState["kind"]): ViewerSource {
   const [viewer, setViewer] = useState(unknownViewer);
@@ -25,11 +27,25 @@ export function useViewerSource(state: SessionState["kind"]): ViewerSource {
   }, []);
 
   useEffect(() => {
-    if (state === "signed-in" || state === "open") void refresh();
     if (state === "signed-out") {
       latest.current += 1;
       setViewer(unknownViewer);
+      return;
     }
+
+    if (state !== "signed-in" && state !== "open") return;
+    void refresh();
+    const refreshIfVisible = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
+    const timer = window.setInterval(refreshIfVisible, refreshMs);
+    window.addEventListener("focus", refreshIfVisible);
+    document.addEventListener("visibilitychange", refreshIfVisible);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshIfVisible);
+      document.removeEventListener("visibilitychange", refreshIfVisible);
+    };
   }, [state, refresh]);
 
   return { viewer, refresh };

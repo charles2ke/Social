@@ -16,8 +16,11 @@ export const facebookSpec: PlatformSpec = {
   oauth: metaOAuth(["pages_show_list", "pages_manage_posts", "pages_read_engagement", "read_insights"]),
   async getProfile(ctx) {
     // Publishing targets a Page feed, so the connected identity must be the Page the
-    // user administers — not the /me user id that authorized the app.
-    const pages = await ctx.request<{ data?: { id: string; name?: string }[] }>(`${GRAPH_API}/me/accounts?fields=id,name`);
+    // user administers — not the /me user id that authorized the app. Publishing
+    // also requires the Page token returned alongside that Page.
+    const pages = await ctx.request<{ data?: { id: string; name?: string; access_token?: string }[] }>(
+      `${GRAPH_API}/me/accounts?fields=id,name,access_token`,
+    );
     const preferred = ctx.env.FACEBOOK_PAGE_ID;
     const page = preferred ? pages.data?.find((candidate) => candidate.id === preferred) : pages.data?.[0];
     if (!page) {
@@ -27,7 +30,12 @@ export const facebookSpec: PlatformSpec = {
           : "The authorized account manages no Facebook Page — publishing requires one",
       );
     }
-    return { id: page.id, name: page.name ?? page.id };
+    if (!page.access_token) throw new Error(`Facebook Page ${page.id} did not return a Page access token`);
+    return {
+      id: page.id,
+      name: page.name ?? page.id,
+      accessToken: page.access_token,
+    };
   },
   async publish(ctx, post) {
     const pageId = encodeURIComponent(requireExternalId(ctx));

@@ -64,6 +64,46 @@ test("keeps a draft dropped on today late in the evening on today", async ({ pag
   await snap(page, "calendar-late-drop");
 });
 
+test("calendar uses retry and successful publish completion times", async ({ page }) => {
+  const now = new Date();
+  const completedAt = new Date(now.getFullYear(), now.getMonth(), 2, 14, 20).toISOString();
+  const scheduledFor = nextMonth(10, 10, 0).toISOString();
+  const nextAttemptAt = nextMonth(11, 11, 0).toISOString();
+  await page.route(`${apiOrigin}/posts`, (route) => route.fulfill({
+    json: [
+      {
+        id: "retry-calendar",
+        text: "Retry time in calendar",
+        status: "scheduled",
+        scheduledFor,
+        nextAttemptAt,
+        createdAt: scheduledFor,
+        media: [],
+        platforms: [],
+      },
+      {
+        id: "published-calendar",
+        text: "Completion time in calendar",
+        status: "published",
+        scheduledFor: new Date(now.getFullYear(), now.getMonth() - 1, 2, 9, 0).toISOString(),
+        createdAt: new Date(now.getFullYear(), now.getMonth() - 1, 2, 8, 0).toISOString(),
+        attempts: [{ platform: "linkedin", status: "success", completedAt }],
+        media: [],
+        platforms: [],
+      },
+    ],
+  }));
+  await page.goto("/calendar");
+  const completedDay = new Date(completedAt);
+  const publishedChip = page.getByRole("region", { name: dayLabel(completedDay) }).getByRole("button", { name: "Completion time in calendar" });
+  await expect(publishedChip).toContainText(completedDay.toLocaleTimeString(undefined, { timeStyle: "short" }));
+
+  await page.getByRole("button", { name: "Next month" }).click();
+  const retryDay = nextMonth(11, 11, 0);
+  const retryChip = page.getByRole("region", { name: dayLabel(retryDay) }).getByRole("button", { name: "Retry time in calendar" });
+  await expect(retryChip).toContainText(retryDay.toLocaleTimeString(undefined, { timeStyle: "short" }));
+});
+
 test("moves a post to an exact time without dragging, in the week view too", async ({ page, api }) => {
   const text = uniqueText("Moved by form");
   const { id } = await post<Post>(api, "/schedule", { text, platforms: ["linkedin"], scheduledFor: nextMonth(11).toISOString() });
@@ -185,7 +225,10 @@ test.describe("with a team", () => {
     await expect(editor.getByRole("status")).toContainText("Submitted for approval.");
 
     await reviewer.reload();
+    const pendingPost = ((await (await api.get("/posts")).json()) as Post[]).find((item) => item.text === `${text} on the 15th`)!;
+    const reviewRequest = reviewer.waitForRequest((request) => request.url() === `${apiOrigin}/posts/${pendingPost.id}/review`);
     await reviewer.getByRole("article").filter({ hasText: `${text} on the 15th` }).getByRole("button", { name: "Approve" }).click();
+    expect((await reviewRequest).postDataJSON()).toMatchObject({ submissionId: expect.any(String), submittedAt: expect.any(String) });
     await expect(reviewer.getByRole("status")).toContainText("Post approved.");
 
     await editor.goto("/posts");
@@ -210,21 +253,61 @@ test.describe("with a team", () => {
 test("charts stored snapshots over time and exports them", async ({ page }) => {
   // Mock mode reports zeros, so the chart gets a made-up history; the export below is the real API's.
   const day = (ago: number) => new Date(Date.now() - ago * 86_400_000).toISOString();
-  const history = Array.from({ length: 14 }, (_, index) => 13 - index).flatMap((ago) => [
-    { postId: "post-one-1", platform: "linkedin", externalPostId: "1", metrics: { impressions: 1400 - ago * 90, engagements: 120 - ago * 8, likes: 60 - ago * 4, comments: 12 }, capturedAt: day(ago) },
-    { postId: "post-two-2", platform: "facebook", externalPostId: "2", metrics: { impressions: 900 - ago * 40, likes: 45 - ago * 2 }, capturedAt: day(ago) },
-  ]);
-  await page.route(`${apiOrigin}/analytics/snapshots?*`, (route) => route.fulfill({ json: history }));
+  const history: { postId: string; platform: string; externalPostId: string; text?: string; metrics: Partial<Record<"impressions" | "engagements" | "likes" | "comments", number>>; capturedAt: string }[] =
+    Array.from({ length: 14 }, (_, index) => 13 - index).flatMap((ago) => [
+      { postId: "post-one-1", platform: "linkedin", externalPostId: "1", text: "Text from snapshot history", metrics: { impressions: 1400 - ago * 90, engagements: 120 - ago * 8, likes: 60 - ago * 4, comments: 12 }, capturedAt: day(ago) },
+      { postId: "post-two-2", platform: "facebook", externalPostId: "2", text: "Facebook history text", metrics: { impressions: 900 - ago * 40, likes: 45 - ago * 2 }, capturedAt: day(ago) },
+    ]);
+  history.unshift({ postId: "post-stable-3", platform: "linkedin", externalPostId: "3", metrics: { impressions: 100, engagements: 5 }, capturedAt: day(40) });
+  let postsRequests = 0;
+  await page.route(`${apiOrigin}/posts`, (route) => {
+    postsRequests += 1;
+    return route.fulfill({ json: [] });
+  });
+  await page.route(`${apiOrigin}/analytics/snapshots?*`, (route) => {
+    expect(new URL(route.request().url()).searchParams.get("includeBaseline")).toBe("true");
+    return route.fulfill({ json: history });
+  });
   await page.goto("/analytics");
-  await expect(page.getByRole("img", { name: /Total impressions per day/ })).toHaveAccessibleName("Total impressions per day. Latest: LinkedIn 1,400, Facebook 900");
-  await expect(page.locator("svg circle title")).toHaveCount(28);
+  await expect(page.getByRole("img", { name: /Total impressions per day/ })).toHaveAccessibleName("Total impressions per day. Latest: LinkedIn 1,500, Facebook 900");
+  await expect(page.locator("svg circle title")).toHaveCount(29);
+  await expect(page.locator("svg circle title").first()).toHaveText(/^LinkedIn, .*: 100$/);
+  await expect(page.getByRole("region", { name: "Posts by latest numbers" }).getByRole("row")).toHaveCount(3);
+  await expect(page.getByRole("row", { name: /Text from snapshot history/ })).toBeVisible();
+  expect(postsRequests).toBe(0);
   await snap(page, "analytics");
   await page.getByLabel("Metric").selectOption("engagements");
-  await expect(page.getByRole("list", { name: "Latest totals" }).getByRole("listitem")).toHaveText(["LinkedIn: 120"]);
+  await expect(page.getByRole("list", { name: "Latest totals" }).getByRole("listitem")).toHaveText(["LinkedIn: 125"]);
 
   const download = page.waitForEvent("download");
   await page.getByRole("button", { name: "Export CSV" }).click();
   expect((await download).suggestedFilename()).toBe("social-analytics.csv");
+});
+
+test("charts a baseline-only platform at the start of the selected range", async ({ page }) => {
+  let from = "";
+  await page.route(`${apiOrigin}/analytics/snapshots?*`, (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    expect(query.get("includeBaseline")).toBe("true");
+    from = query.get("from") ?? "";
+    return route.fulfill({
+      json: [
+        {
+          postId: "baseline-only",
+          platform: "linkedin",
+          externalPostId: "baseline",
+          metrics: { impressions: 700 },
+          capturedAt: new Date(Date.parse(from) - 40 * 86_400_000).toISOString(),
+        },
+      ],
+    });
+  });
+  await page.goto("/analytics");
+
+  await expect(page.getByRole("img", { name: "Total impressions per day. Latest: LinkedIn 700" })).toBeVisible();
+  const boundary = new Date(from);
+  const boundaryLabel = boundary.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  await expect(page.locator("svg circle title")).toHaveText(`LinkedIn, ${boundaryLabel}: 700`);
 });
 
 test("takes a snapshot of a published post", async ({ page, api }) => {

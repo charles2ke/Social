@@ -31,6 +31,22 @@ function visibleDays(view: View, anchor: Date): Date[] {
 
 /** When the post goes, or went, out; undefined for a draft without a planned time. */
 function timeOf(post: StoredPost): Date | undefined {
+  if (post.status === "scheduled") {
+    const times = [post.scheduledFor, post.nextAttemptAt].flatMap((value) => {
+      const time = value ? Date.parse(value) : Number.NaN;
+      return Number.isNaN(time) ? [] : [time];
+    });
+    if (times.length) return new Date(Math.max(...times));
+  }
+  if (post.status === "published") {
+    const completed = (post.attempts ?? [])
+      .filter((attempt) => attempt.status === "success" && attempt.completedAt)
+      .flatMap((attempt) => {
+        const time = Date.parse(attempt.completedAt!);
+        return Number.isNaN(time) ? [] : [time];
+      });
+    if (completed.length) return new Date(Math.max(...completed));
+  }
   if (post.scheduledFor) return new Date(post.scheduledFor);
   return post.status === "draft" ? undefined : new Date(post.createdAt);
 }

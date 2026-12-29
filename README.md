@@ -267,8 +267,12 @@ Facebook and LinkedIn posts carry native media. Facebook fetches each file
 from its URL: one image goes to `/photos`, several are uploaded unpublished
 and attached to one feed post, and a video goes to `/videos`. LinkedIn does
 not fetch URLs, so the API downloads each file and uploads it through
-`registerUpload` before creating the share. If an upload fails, the post is
-reported as failed for that platform instead of going out without its media.
+`registerUpload` before creating the share. Facebook connection resolves the
+selected Page and stores its Page access token for subsequent Page API calls.
+LinkedIn requests synchronous image uploads and boundedly checks asynchronous
+video processing before creating the share. If an upload or processing step
+fails, the post is reported as failed for that platform instead of going out
+without its media.
 
 ### Connecting an account
 
@@ -334,7 +338,7 @@ response bodies are JSON.
 | `GET /api/oauth/:platform/start` | Start connecting an account: redirects to the platform's consent screen, or returns `{ url }` when asked for JSON; optional `returnTo` dashboard URL |
 | `GET /api/oauth/:platform/callback` | OAuth callback (authenticated by its signed `state`) |
 | `GET /drafts`, `POST /drafts` | List drafts; save `{ text, media, platforms?, platformOverrides? }` as a draft |
-| `POST /drafts/:id` | Edit a draft, scheduled or failed post in place; fields left out keep their values (409 with the post once it is publishing, published or cancelled). A scheduled post must keep at least one platform and fit their text limits. `scheduledFor` moves a scheduled post; on a draft it is only a planned time (`null` removes it) and does not queue anything |
+| `POST /drafts/:id` | Edit a draft, scheduled or failed post in place; fields left out keep their values (409 with the post once it is publishing, published or cancelled). A post that stays scheduled must keep at least one platform and fit their text limits; an edit that needs fresh approval returns it to draft and may be incomplete. `scheduledFor` moves a scheduled post; on a draft it is only a planned time (`null` removes it) and does not queue anything |
 | `POST /media/validate` | Per-platform compatibility report for a draft's media |
 | `POST /publish` | Publish without saving a post; returns a per-platform `status` |
 | `POST /schedule` | Queue a post for the worker |
@@ -343,10 +347,10 @@ response bodies are JSON.
 | `POST /posts/:id/publish` | Publish a saved post now, optionally applying `{ text, media, platforms, platformOverrides }` first; returns `{ post, results }` |
 | `POST /posts/:id/cancel` | Cancel a draft, scheduled or failed post |
 | `POST /posts/:id/submit` | Submit a draft, scheduled or failed post for approval |
-| `POST /posts/:id/review` | `{ decision: "approve" \| "reject", submittedAt, note? }`, where `submittedAt` is the post's `approval.at`, so a post that changed meanwhile answers 409 (reviewers and the admin) |
+| `POST /posts/:id/review` | `{ decision: "approve" \| "reject", submissionId, submittedAt, note? }`, naming `approval.submissionId` and `approval.at`, so a post that changed meanwhile answers 409 even if resubmitted in the same millisecond (reviewers and the admin) |
 | `GET /posts/:id/events` | The post's history: who created, edited, submitted, reviewed, scheduled, published or cancelled it |
 | `GET /analytics/:platform/:postId` | Metrics for a published post |
-| `GET /analytics/snapshots` | Stored snapshots, oldest first; optional `from`, `to`, `platform`, `postId` (default the last 90 days, at most 366) |
+| `GET /analytics/snapshots` | Stored snapshots, oldest first; optional `from`, `to`, `platform`, `postId` (default the last 90 days, at most 366); `includeBaseline=true` also returns each post/platform's latest snapshot before `from` to seed charts |
 | `POST /analytics/snapshots` | Take a snapshot of recently published posts now |
 | `GET /analytics/export.csv` | The same snapshots as a CSV file |
 
@@ -543,7 +547,8 @@ scheduling a post that was never saved, and so the MCP `publish_post` and
   takes it out of the queue. Giving it a new time before it is approved makes it
   a draft planned for that time.
 - A post's **History** records people's actions. What the worker did is in the
-  post's per-platform results.
+  post's per-platform results. New history entries retain the member's immutable
+  ID alongside their name, even after removal; older entries have only the name.
 
 ## Analytics history
 
@@ -553,6 +558,13 @@ the metrics of posts published in the last 30 days and stores them. The
 CSV. History starts with the first snapshot; earlier numbers are not filled
 in. A metric a platform doesn't report is left empty, and in mock mode every
 number is zero.
+
+The tracking window starts at each successful platform attempt's completion,
+not the planned schedule. Captures use that attempt's connected account; a
+disconnected account is skipped rather than using a replacement's credentials.
+Failed captures wait the same interval before another automatic attempt (manual
+captures have a one-minute retry interval). Charts carry forward the latest
+snapshot from before the selected range, without inventing earlier metrics.
 
 ## MCP
 

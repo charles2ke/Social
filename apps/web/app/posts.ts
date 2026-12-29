@@ -4,10 +4,10 @@ import { clearSession, sessionToken } from "./session";
 
 /** Mirrors `StoredPost` in apps/api/src/posts.ts. */
 export type PostStatus = "draft" | "scheduled" | "publishing" | "published" | "failed" | "cancelled";
-export type PostAttempt = { platform: string; status: string; externalPostId?: string; error?: string };
-/** The decision on a post's current content; any content change drops it. `at` names the submission or decision. */
-export type Approval = { status: "pending" | "approved" | "rejected"; by: string; at: string; note?: string };
-export type PostEvent = { actor: string; action: string; detail?: string; createdAt: string };
+export type PostAttempt = { platform: string; status: string; externalPostId?: string; error?: string; completedAt?: string; accountId?: string };
+/** The decision on current content; any content change drops it. `submissionId` identifies the reviewed revision. */
+export type Approval = { status: "pending" | "approved" | "rejected"; by: string; at: string; submissionId: string; note?: string };
+export type PostEvent = { actor: string; actorId?: string; action: string; detail?: string; createdAt: string };
 export type StoredPost = {
   id: string;
   text: string;

@@ -120,6 +120,7 @@ model Post {
   approvalBy     String?        @map("approval_by")
   approvalAt     DateTime?      @map("approval_at") @db.Timestamptz(3)
   approvalNote   String?        @map("approval_note")
+  approvalSubmissionId String?  @map("approval_submission_id")
 
   attempts  PlatformPublishAttempt[]
   events    PostEvent[]
@@ -131,13 +132,14 @@ model Post {
 }
 
 /// Audit trail: who did what to a post. Written in the same transaction as the
-/// change it records, and never updated. `actor` is a name rather than a
-/// foreign key so the trail outlives a removed member.
+/// change it records, and never updated. Actor identity is not a foreign key,
+/// so both the immutable ID and name outlive a removed member.
 model PostEvent {
   id        String   @id @default(cuid())
   postId    String   @map("post_id")
   post      Post     @relation(fields: [postId], references: [id], onDelete: Cascade)
   actor     String
+  actorId   String?  @map("actor_id")
   action    String
   detail    String?
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
@@ -176,6 +178,7 @@ model PlatformPublishAttempt {
   @@unique([postId, platform])
   @@index([postId])
   @@index([accountId])
+  @@index([status, completedAt])
   @@map("platform_publish_attempts")
 }
 
@@ -186,6 +189,7 @@ model AnalyticsSnapshot {
   accountId      String?  @map("account_id")
   postId         String?  @map("post_id")
   post           Post?    @relation(fields: [postId], references: [id], onDelete: Cascade)
+  /// Absent for a failed capture marker; these rows back off retries but are not history.
   externalPostId String?  @map("external_post_id")
   account        Account? @relation(fields: [accountId], references: [id], onDelete: Cascade)
   platform       Platform

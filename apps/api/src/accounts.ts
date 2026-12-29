@@ -14,6 +14,7 @@ type StoredToken = { token: TokenSet; revision: string };
 
 export interface AccountRepository {
   list(): Promise<ConnectedAccount[]>;
+  get(accountId: string): Promise<ConnectedAccount | undefined>;
   findByPlatform(platform: PlatformId): Promise<ConnectedAccount | undefined>;
   connect(platform: PlatformId, profile: Profile, token: TokenSet): Promise<ConnectedAccount>;
   readToken(accountId: string): Promise<StoredToken | undefined>;
@@ -30,6 +31,9 @@ export function createMemoryAccountRepository(): AccountRepository {
   return {
     async list() {
       return [...accounts.values()];
+    },
+    async get(accountId) {
+      return accounts.get(accountId);
     },
     async findByPlatform(platform) {
       return [...accounts.values()].find((account) => account.platform === platform);
@@ -99,6 +103,10 @@ export async function createPrismaAccountRepository(options: { prisma?: PrismaCl
     async list() {
       const rows = await prisma.account.findMany({ where: connected, include: { token: true }, orderBy: { createdAt: "asc" } });
       return rows.map(toAccount);
+    },
+    async get(accountId) {
+      const row = await prisma.account.findFirst({ where: { id: accountId, ...connected }, include: { token: true } });
+      return row ? toAccount(row) : undefined;
     },
     async findByPlatform(platform) {
       const row = await prisma.account.findFirst({
