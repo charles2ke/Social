@@ -1,5 +1,7 @@
 # Social
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-charles2ke-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/charles2ke)
+
 AGPL-3.0 self-hosted social-media manager with a Next.js dashboard, Fastify API, and MCP server.
 
 **Live demo: https://charles2ke.github.io/Social/** — a static export of the
