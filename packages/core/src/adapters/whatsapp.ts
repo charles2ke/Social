@@ -1,5 +1,6 @@
 import { requireEnv, type PlatformSpec } from "./base.js";
 import { GRAPH_API, metaOAuth } from "./meta.js";
+import { isUnknownPublishOutcome } from "../publish-error.js";
 
 const DEFAULT_CONCURRENCY = 5;
 
@@ -60,6 +61,12 @@ export const whatsappSpec: PlatformSpec = {
     const ids = sent.flatMap((result) => (result.status === "fulfilled" ? (result.value.messages?.map((message) => message.id) ?? []) : []));
     // A partial delivery still counts as published; only a total failure is an error.
     if (!ids.length) {
+      const ambiguous = sent.find((result) =>
+        result.status === "rejected"
+        && result.reason instanceof Error
+        && isUnknownPublishOutcome(result.reason)
+      );
+      if (ambiguous?.status === "rejected") throw ambiguous.reason;
       const failure = sent.find((result) => result.status === "rejected");
       if (failure?.status === "rejected") throw failure.reason;
       throw new Error("WhatsApp did not return a message id");

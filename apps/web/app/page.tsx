@@ -11,6 +11,8 @@ import {
   callApi,
   errorMessage,
   isEditable,
+  isPayloadLocked,
+  reconciliationGuideUrl,
   type PostStatus,
   type PublishNowResponse,
   type PublishResult,
@@ -22,7 +24,7 @@ import { StorageNotice, useStorageMode } from "./components/storage-notice";
 type Compatibility = { platform: string; compatible: boolean; reason?: string };
 type PlatformInfo = { id: string; textConstraints?: TextConstraints };
 /** `postsLink` appends a link to the Posts page, where the saved post can be found. */
-type Status = { message: string; tone: "info" | "warning" | "error" | "success"; postsLink?: boolean };
+type Status = { message: string; tone: "info" | "warning" | "error" | "success"; postsLink?: boolean; reconciliationLink?: boolean };
 type Action = "loading" | "saving" | "publishing" | "scheduling";
 
 const defaultPlatforms = ["instagram"];
@@ -30,7 +32,7 @@ const defaultPlatforms = ["instagram"];
 const editingHints: Partial<Record<PostStatus, string>> = {
   draft: "Editing a saved draft.",
   scheduled: "Editing a scheduled post — changes apply when you update the schedule.",
-  failed: "Editing a failed post — publishing again skips the platforms that already succeeded.",
+  failed: "Editing a failed post — publish again to retry.",
 };
 
 /** `datetime-local` needs a local `YYYY-MM-DDTHH:mm` value, not the UTC string `toISOString()` returns. */
@@ -52,11 +54,13 @@ function chosenOverrides(overrides: Record<string, string>, platforms: string[])
  * its subtree out of static prerendering, so it sits in its own Suspense
  * boundary and the rest of the composer still prerenders.
  */
-function PostParam({ onChange }: { onChange: (id: string | null) => void }) {
-  const id = useSearchParams().get("post");
+function PostParam({ onChange }: { onChange: (id: string | null, copy: boolean) => void }) {
+  const params = useSearchParams();
+  const id = params.get("post");
+  const copy = params.get("copy") === "1";
   useLayoutEffect(() => {
-    onChange(id);
-  }, [id, onChange]);
+    onChange(id, copy);
+  }, [id, copy, onChange]);
   return null;
 }
 
@@ -64,7 +68,8 @@ export default function Dashboard() {
   const router = useRouter();
   const storage = useStorageMode();
   /** The stored post being edited; unset while composing a new one. */
-  const [post, setPost] = useState<{ id: string; status: PostStatus } | undefined>(undefined);
+  const [post, setPost] = useState<StoredPost | undefined>(undefined);
+  const payloadLocked = post ? isPayloadLocked(post) : false;
   // Tracks the post id synchronously, so the composer's own URL updates are not mistaken for navigation.
   const currentId = useRef<string | undefined>(undefined);
   const session = useRef(0);
@@ -83,6 +88,7 @@ export default function Dashboard() {
   const [later, setLater] = useState(false);
   const [scheduledFor, setScheduledFor] = useState("");
   const [busy, setBusy] = useState<Action | undefined>(undefined);
+  const contentReadOnly = payloadLocked || busy === "publishing";
 
   useLayoutEffect(() => () => { session.current += 1; currentId.current = undefined; }, []);
 
@@ -129,7 +135,7 @@ export default function Dashboard() {
   const track = useCallback(
     (stored: StoredPost | undefined) => {
       currentId.current = stored?.id;
-      setPost(stored ? { id: stored.id, status: stored.status } : undefined);
+      setPost(stored);
       router.replace(stored ? `/?post=${encodeURIComponent(stored.id)}` : "/", { scroll: false });
     },
     [router],
@@ -141,7 +147,7 @@ export default function Dashboard() {
   }, []);
 
   const load = useCallback(
-    async (id: string) => {
+    async (id: string, copy: boolean) => {
       currentId.current = id;
       const activeSession = session.current;
       setBusy("loading"); setResults([]); setStatus({ message: "Loading the post…", tone: "info" });
@@ -159,13 +165,14 @@ export default function Dashboard() {
         setSelected(stored.platforms.filter((platform) => publishablePlatformIds.includes(platform)));
         const scheduled = stored.status === "scheduled" && stored.scheduledFor ? new Date(stored.scheduledFor) : undefined;
         setLater(Boolean(scheduled)); setScheduledFor(scheduled ? toLocalInputValue(scheduled) : "");
-        if (isEditable(stored.status)) {
-          setPost({ id: stored.id, status: stored.status }); setStatus(undefined);
+        if (isEditable(stored.status) && !copy) {
+          setPost(stored); setStatus(undefined);
           return;
         }
         // A published, cancelled or in-flight post cannot change, so its content starts a new post instead.
         track(undefined);
-        setStatus({ message: `That post is ${stored.status}, so it was copied into a new post.`, tone: "info" });
+        setLater(false); setScheduledFor("");
+        setStatus({ message: copy ? "Post copied into a new post for editing. Publishing a copy may duplicate previous deliveries." : `That post is ${stored.status}, so it was copied into a new post. Publishing a copy may duplicate previous deliveries.`, tone: "info" });
       } catch (error) {
         if (session.current !== activeSession) return;
         track(undefined);
@@ -178,10 +185,10 @@ export default function Dashboard() {
   );
 
   const onPostParam = useCallback(
-    (id: string | null) => {
-      if ((id ?? undefined) === currentId.current) return;
+    (id: string | null, copy: boolean) => {
+      if (!copy && (id ?? undefined) === currentId.current) return;
       session.current += 1;
-      if (id) { void load(id); return; }
+      if (id) { void load(id, copy); return; }
       // Navigated back to a bare "/" (e.g. the Composer link) while editing: start a new post.
       currentId.current = undefined; setPost(undefined); setBusy(undefined); resetForm();
     },
@@ -189,19 +196,24 @@ export default function Dashboard() {
   );
 
   const startNew = () => { session.current += 1; track(undefined); resetForm(); };
+  const copyPost = () => {
+    session.current += 1;
+    track(undefined); setLater(false); setScheduledFor(""); setResults([]);
+    setStatus({ message: "Post copied into a new post for editing. Publishing a copy may duplicate previous deliveries.", tone: "info" });
+  };
 
   const fail = (error: unknown) => {
-    if (error instanceof ApiError && error.status === 409 && error.post && !isEditable(error.post.status)) {
+    if (error instanceof ApiError && error.status === 409 && error.post && (!isEditable(error.post.status) || isPayloadLocked(error.post))) {
       // Someone else (usually the scheduler worker) moved the post on; keep the edits as a new post rather than lose them.
       track(undefined);
-      setStatus({ message: `${error.message}, so your edits are kept here as a new post.`, tone: "error", postsLink: true });
+      setStatus({ message: `${error.message}, so your edits are kept here as a new post. Publishing it may duplicate previous deliveries.`, tone: "error", postsLink: true });
       return;
     }
     setStatus({ message: errorMessage(error), tone: "error" });
   };
 
   const saveDraft = async () => {
-    if (busy) return;
+    if (busy || payloadLocked) return;
     if (!text.trim() && media.length === 0) { setStatus({ message: "Write something or attach media before saving", tone: "error" }); return; }
     const activeSession = session.current;
     setBusy("saving"); setResults([]); setStatus({ message: "Saving…", tone: "info" });
@@ -220,8 +232,8 @@ export default function Dashboard() {
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (busy) return;
-    if (selected.length === 0) { setStatus({ message: "Choose at least one platform to publish to", tone: "error" }); return; }
-    if (tooLong.length > 0) {
+    if ((payloadLocked ? post?.platforms.length : selected.length) === 0) { setStatus({ message: "Choose at least one platform to publish to", tone: "error" }); return; }
+    if (!payloadLocked && tooLong.length > 0) {
       const names = tooLong.map((platform) => platformMeta(platform).label).join(", ");
       setStatus({ message: `The text is too long for ${names}. Shorten it, or customize the text for ${tooLong.length === 1 ? "that platform" : "those platforms"}.`, tone: "error" });
       return;
@@ -240,7 +252,9 @@ export default function Dashboard() {
     try {
       if (when) {
         const scheduled = await callApi<StoredPost>("/schedule", {
-          body: { ...content, scheduledFor: when.toISOString(), ...(post ? { id: post.id } : {}) },
+          body: payloadLocked && post
+            ? { id: post.id, platforms: post.platforms, scheduledFor: when.toISOString() }
+            : { ...content, scheduledFor: when.toISOString(), ...(post ? { id: post.id } : {}) },
         });
         if (session.current !== activeSession) return;
         track(scheduled);
@@ -259,7 +273,8 @@ export default function Dashboard() {
         track(created);
         target = created;
       }
-      const published = await callApi<PublishNowResponse>(`/posts/${encodeURIComponent(target.id)}/publish`, { body: content });
+      const published = await callApi<PublishNowResponse>(`/posts/${encodeURIComponent(target.id)}/publish`,
+        payloadLocked ? { method: "POST" } : { body: content });
       if (session.current !== activeSession) return;
       setResults(published.results);
       if (published.post.status === "published") {
@@ -267,10 +282,16 @@ export default function Dashboard() {
         setStatus({ message: "Published.", tone: "success", postsLink: true });
       } else {
         track(published.post);
+        const unknown = published.results.filter((result) => result.status === "unknown");
         setStatus({
-          message: "Some platforms failed, so the post was saved as failed. Fix it and publish again — platforms that already succeeded are skipped.",
+          message: unknown.length
+            ? `A publish outcome is unconfirmed for ${unknown.map((result) => platformMeta(result.platform).label).join(", ")}. Check the provider and follow the reconciliation workflow before retrying to avoid duplicates.`
+            : isPayloadLocked(published.post)
+              ? "Some platforms failed. Retry the unchanged post, or copy it to make edits — platforms that already succeeded are skipped."
+              : "Some platforms failed, so the post was saved as failed. Fix it and publish again.",
           tone: "error",
           postsLink: true,
+          reconciliationLink: unknown.length > 0,
         });
       }
     } catch (error) { if (session.current === activeSession) fail(error); }
@@ -312,7 +333,10 @@ export default function Dashboard() {
       {post ? (
         <section className="card flex flex-wrap items-center gap-3 py-3" aria-label="Editing a saved post">
           <StatusBadge status={post.status} />
-          <p className="text-sm text-ink-muted">{editingHints[post.status]}</p>
+          <p className="text-sm text-ink-muted">{payloadLocked
+            ? "Content is locked because a delivery is pending or confirmed. Retry or reschedule the unchanged post, or copy it to edit. Publishing a copy may duplicate previous deliveries."
+            : editingHints[post.status]}</p>
+          {payloadLocked ? <button type="button" onClick={copyPost} className="btn-ghost px-3 py-1.5 text-xs" disabled={Boolean(busy)}>Copy to new post</button> : null}
           <button type="button" onClick={startNew} className="btn-ghost ml-auto px-3 py-1.5 text-xs" disabled={Boolean(busy)}>
             <PlusIcon width={14} height={14} /> New post
           </button>
@@ -328,9 +352,10 @@ export default function Dashboard() {
           <textarea
             aria-label="Post text"
             value={text}
+            readOnly={contentReadOnly}
             onChange={(event) => setText(event.target.value)}
             placeholder="Share an update…"
-            required
+            required={media.length === 0}
             className="field min-h-40 resize-y leading-relaxed"
           />
           {usages.length > 0 ? (
@@ -372,6 +397,7 @@ export default function Dashboard() {
                         <button
                           type="button"
                           className="btn-ghost px-2 py-1 text-xs"
+                          disabled={contentReadOnly}
                           onClick={() => setOverrides((current) => Object.fromEntries(Object.entries(current).filter(([id]) => id !== platform)))}
                         >
                           <TrashIcon width={12} height={12} /> Use the main text
@@ -380,6 +406,7 @@ export default function Dashboard() {
                       <textarea
                         id={`override-${platform}`}
                         value={overrides[platform]}
+                        readOnly={contentReadOnly}
                         onChange={(event) => setOverrides((current) => ({ ...current, [platform]: event.target.value }))}
                         placeholder={`Leave empty to post the main text on ${label}`}
                         className="field min-h-24 resize-y leading-relaxed"
@@ -395,6 +422,7 @@ export default function Dashboard() {
                       key={platform}
                       type="button"
                       className="btn-ghost px-3 py-1.5 text-xs"
+                      disabled={contentReadOnly}
                       // Starts from the main text, which is usually the thing to trim.
                       onClick={() => setOverrides((current) => ({ ...current, [platform]: text }))}
                     >
@@ -416,6 +444,7 @@ export default function Dashboard() {
               Media URL
               <input
                 type="url"
+                disabled={contentReadOnly}
                 value={mediaUrl}
                 onChange={(event) => setMediaUrl(event.target.value)}
                 onKeyDown={mediaKeyDown}
@@ -427,6 +456,7 @@ export default function Dashboard() {
               Alt text
               <input
                 type="text"
+                disabled={contentReadOnly}
                 value={altText}
                 onChange={(event) => setAltText(event.target.value)}
                 onKeyDown={mediaKeyDown}
@@ -435,7 +465,7 @@ export default function Dashboard() {
               />
             </label>
           </div>
-          <button type="button" onClick={addMedia} className="btn-ghost">
+          <button type="button" onClick={addMedia} className="btn-ghost" disabled={contentReadOnly}>
             <PlusIcon width={16} height={16} /> Add media
           </button>
 
@@ -454,6 +484,7 @@ export default function Dashboard() {
                   </div>
                   <button
                     type="button"
+                    disabled={contentReadOnly}
                     onClick={() => setMedia((items) => items.filter((existing) => existing.url !== item.url))}
                     className="btn-ghost px-2 py-2"
                     title={`Remove ${item.url}`}
@@ -484,10 +515,10 @@ export default function Dashboard() {
               Publish to <span className="text-sm font-normal text-ink-muted">({selected.length} selected)</span>
             </h2>
             <div className="flex gap-2">
-              <button type="button" className="btn-ghost px-3 py-1.5 text-xs" onClick={() => setSelected([...publishablePlatformIds])}>
+              <button type="button" className="btn-ghost px-3 py-1.5 text-xs" disabled={contentReadOnly} onClick={() => setSelected([...publishablePlatformIds])}>
                 Select all
               </button>
-              <button type="button" className="btn-ghost px-3 py-1.5 text-xs" onClick={() => setSelected([])} disabled={selected.length === 0}>
+              <button type="button" className="btn-ghost px-3 py-1.5 text-xs" onClick={() => setSelected([])} disabled={contentReadOnly || selected.length === 0}>
                 Clear
               </button>
             </div>
@@ -514,7 +545,7 @@ export default function Dashboard() {
                     type="checkbox"
                     className="sr-only"
                     checked={checked}
-                    disabled={unsupported}
+                    disabled={unsupported || contentReadOnly}
                     onChange={() =>
                       setSelected((items) => (items.includes(platform) ? items.filter((item) => item !== platform) : [...items, platform]))
                     }
@@ -534,7 +565,7 @@ export default function Dashboard() {
           </div>
           <div className="space-y-3 border-t border-edge pt-4">
             <label className="flex items-center gap-2 text-sm font-medium">
-              <input type="checkbox" checked={later} onChange={(event) => setLater(event.target.checked)} className="h-4 w-4 accent-brand" />
+              <input type="checkbox" checked={later} disabled={busy === "publishing"} onChange={(event) => setLater(event.target.checked)} className="h-4 w-4 accent-brand" />
               <ClockIcon width={16} height={16} className="text-ink-muted" />
               Schedule for later
             </label>
@@ -544,6 +575,7 @@ export default function Dashboard() {
                 <input
                   type="datetime-local"
                   value={scheduledFor}
+                  disabled={busy === "publishing"}
                   min={toLocalInputValue(new Date())}
                   onChange={(event) => setScheduledFor(event.target.value)}
                   className="field mt-1 font-normal"
@@ -559,11 +591,11 @@ export default function Dashboard() {
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            <button type="submit" className="btn-primary w-full sm:w-auto" disabled={Boolean(busy) || selected.length === 0}>
+            <button type="submit" className="btn-primary w-full sm:w-auto" disabled={Boolean(busy) || (payloadLocked ? !post?.platforms.length : selected.length === 0)}>
               {primaryLabel}
             </button>
             {/* A scheduled post is saved through "Update schedule", which keeps its content and time together. */}
-            {post?.status !== "scheduled" ? (
+            {post?.status !== "scheduled" && !payloadLocked ? (
               <button type="button" onClick={saveDraft} className="btn-ghost w-full sm:w-auto" disabled={Boolean(busy)}>
                 {busy === "saving" ? "Saving…" : post?.status === "failed" ? "Save changes" : "Save draft"}
               </button>
@@ -587,6 +619,9 @@ export default function Dashboard() {
             }`}
           >
             {status.message}
+            {status.reconciliationLink ? (
+              <>{" "}<a href={reconciliationGuideUrl} className="font-medium text-brand underline">Reconciliation guide</a>.</>
+            ) : null}
             {status.postsLink ? (
               <>
                 {" "}
@@ -611,6 +646,10 @@ export default function Dashboard() {
                         <LinkIcon width={14} height={14} /> view
                       </a>
                     ) : null}
+                  </span>
+                ) : result.status === "unknown" ? (
+                  <span className="ml-auto flex items-center gap-2 text-amber-600 dark:text-amber-400">
+                    <ClockIcon width={16} height={16} /> outcome unconfirmed — {result.error}
                   </span>
                 ) : (
                   <span className="ml-auto flex items-center gap-2 text-rose-500">

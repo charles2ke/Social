@@ -181,6 +181,80 @@ describe("publishing", () => {
     const allFail = stubFetch([{ status: 400, body: { error: { message: "Invalid number" } } }, { status: 400, body: { error: { message: "Invalid number" } } }]);
     await expect(createAdapters({ env: twoRecipients, fetch: allFail.doFetch }).whatsapp.publish(token, { text: "Hi" })).rejects.toBeInstanceOf(PlatformApiError);
   });
+
+  it("preserves WhatsApp timeout ambiguity across recipients after a normal failure", async () => {
+    const doFetch = async (_url: string, init?: RequestInit) => {
+      const recipient = JSON.parse(String(init?.body)).to;
+      if (recipient === "+15550001111") {
+        return {
+          ok: false,
+          status: 400,
+          headers: new Headers(),
+          text: async () => JSON.stringify({ error: { message: "Invalid number" } }),
+        } as Response;
+      }
+      throw new DOMException("provider response timed out", "TimeoutError");
+    };
+    const twoRecipients = { ...env, WHATSAPP_RECIPIENTS: "+15550001111,+15550002222", WHATSAPP_SEND_CONCURRENCY: "1" };
+
+    await expect(createAdapters({ env: twoRecipients, fetch: doFetch }).whatsapp.publish(token, { text: "Hi" }))
+      .rejects.toMatchObject({ name: "TimeoutError" });
+  });
+
+  it("keeps WhatsApp published when another recipient times out but a delivery succeeds", async () => {
+    const doFetch = async (_url: string, init?: RequestInit) => {
+      const recipient = JSON.parse(String(init?.body)).to;
+      if (recipient === "+15550001111") {
+        throw new DOMException("provider response timed out", "TimeoutError");
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => JSON.stringify({ messages: [{ id: "msg-delivered" }] }),
+      } as Response;
+    };
+    const twoRecipients = { ...env, WHATSAPP_RECIPIENTS: "+15550001111,+15550002222", WHATSAPP_SEND_CONCURRENCY: "1" };
+
+    await expect(createAdapters({ env: twoRecipients, fetch: doFetch }).whatsapp.publish(token, { text: "Hi" }))
+      .resolves.toMatchObject({ platformPostId: "msg-delivered" });
+  });
+
+  it("does not replace WhatsApp abort ambiguity with a later normal failure", async () => {
+    const doFetch = async (_url: string, init?: RequestInit) => {
+      const recipient = JSON.parse(String(init?.body)).to;
+      if (recipient === "+15550001111") {
+        throw new DOMException("provider response aborted", "AbortError");
+      }
+      return {
+        ok: false,
+        status: 400,
+        headers: new Headers(),
+        text: async () => JSON.stringify({ error: { message: "Invalid number" } }),
+      } as Response;
+    };
+    const twoRecipients = { ...env, WHATSAPP_RECIPIENTS: "+15550001111,+15550002222", WHATSAPP_SEND_CONCURRENCY: "1" };
+
+    await expect(createAdapters({ env: twoRecipients, fetch: doFetch }).whatsapp.publish(token, { text: "Hi" }))
+      .rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("preserves WhatsApp TypeError connection reset ambiguity", async () => {
+    const doFetch = async (_url: string, init?: RequestInit) => {
+      const recipient = JSON.parse(String(init?.body)).to;
+      if (recipient === "+15550001111") throw new TypeError("connection reset");
+      return {
+        ok: false,
+        status: 400,
+        headers: new Headers(),
+        text: async () => JSON.stringify({ error: { message: "Invalid number" } }),
+      } as Response;
+    };
+    const twoRecipients = { ...env, WHATSAPP_RECIPIENTS: "+15550001111,+15550002222", WHATSAPP_SEND_CONCURRENCY: "1" };
+
+    await expect(createAdapters({ env: twoRecipients, fetch: doFetch }).whatsapp.publish(token, { text: "Hi" }))
+      .rejects.toMatchObject({ name: "TypeError" });
+  });
 });
 
 describe("connecting an account", () => {

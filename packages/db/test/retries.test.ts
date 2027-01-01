@@ -123,6 +123,28 @@ describe("failPost", () => {
 });
 
 describe("per-platform attempts", () => {
+  it("uses a fresh generation for each pending write", async () => {
+    const post = await duePost();
+    const attempt = { postId: post.id, platform: "LINKEDIN" as const };
+    await recordAttempt(prisma, { ...attempt, status: "PENDING" });
+    const first = await prisma.platformPublishAttempt.findUniqueOrThrow({ where: { postId_platform: attempt } });
+    await recordAttempt(prisma, { ...attempt, status: "FAILED" });
+    await recordAttempt(prisma, { ...attempt, status: "PENDING" });
+    const second = await prisma.platformPublishAttempt.findUniqueOrThrow({ where: { postId_platform: attempt } });
+    expect(second.id).not.toBe(first.id);
+  });
+
+  it("rejects attempt writes after a claim was reaped", async () => {
+    const post = await duePost();
+    const [claimed] = await claimDuePosts(prisma, "slow-worker", { claimTimeoutMs: -1 });
+    const attempt = { postId: post.id, platform: "LINKEDIN" as const };
+    const options = { claimToken: claimed!.claimToken! };
+    expect(await recordAttempt(prisma, { ...attempt, status: "PENDING" }, options)).toBe(true);
+    await releaseStaleClaims(prisma);
+    expect(await recordAttempt(prisma, { ...attempt, status: "SUCCESS", externalPostId: "late" }, options)).toBe(false);
+    expect((await prisma.platformPublishAttempt.findUniqueOrThrow({ where: { postId_platform: attempt } })).status).toBe("PENDING");
+  });
+
   it("upserts one row per post/platform so retries are idempotent", async () => {
     const post = await duePost();
 

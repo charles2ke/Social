@@ -28,7 +28,100 @@ async function setup(options: { env?: Record<string, string>; posts?: PostReposi
   });
 }
 
+describe("post edit and publish conflicts", () => {
+  it.each(["publishing", "published"] as const)("reports the actual %s status when editing is no longer allowed", async (status) => {
+    const repository = createMemoryPostRepository();
+    const post = await repository.create({ text: "hello", platforms: ["linkedin"] });
+    let release = () => {};
+    let inFlight: Promise<unknown> | undefined;
+    if (status === "publishing") {
+      const hold = new Promise<void>((resolve) => { release = resolve; });
+      inFlight = repository.publishNow(post.id, {
+        publish: async () => {
+          await hold;
+          return { platformPostId: "confirmed", publishedAt: new Date() };
+        },
+      });
+    } else {
+      await repository.publishNow(post.id, {
+        publish: async () => ({ platformPostId: "confirmed", publishedAt: new Date() }),
+      });
+    }
+
+    const app = await setup({ posts: repository });
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: `/drafts/${post.id}`,
+        headers: auth,
+        payload: { text: "changed" },
+      });
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({ error: `Post is already ${status}`, post: { status } });
+    } finally {
+      release();
+      await inFlight;
+      await app.close();
+    }
+  });
+
+  it.each(["draft", "scheduled", "failed"] as const)("reports a payload lock for a %s post that cannot be published with changes", async (status) => {
+    const repository = createMemoryPostRepository();
+    const post = await repository.create({ text: "hello", platforms: ["linkedin"] });
+    const lockedPost = {
+      ...post,
+      status,
+      attempts: [{ platform: "linkedin" as const, status: "success" }],
+    };
+    const posts: PostRepository = {
+      ...repository,
+      async publishNow() {
+        return { claimed: false, post: lockedPost };
+      },
+    };
+    const app = await setup({ posts });
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: `/posts/${post.id}/publish`,
+        headers: auth,
+        payload: { text: "changed" },
+      });
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({
+        error: "Post content cannot be edited while publish attempts are pending or confirmed",
+        post: { status },
+      });
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 describe("concurrent post validation", () => {
+  it("reports a schedule content conflict even when the post remains scheduled", async () => {
+    const repository = createMemoryPostRepository();
+    const post = await repository.create({ text: "hello", media: [{ url: "https://example.com/a.jpg", kind: "image" }], platforms: ["linkedin", "facebook"] });
+    await repository.publishNow(post.id, { publish: async (platform) => {
+      if (platform === "facebook") throw new Error("failed");
+      return { platformPostId: "confirmed", publishedAt: new Date() };
+    } });
+    const app = await setup({ posts: repository });
+    const original = new Date("2026-01-01T00:00:00Z").toISOString();
+    const next = new Date("2026-01-02T00:00:00Z").toISOString();
+    const unchanged = { text: "hello", mediaUrls: ["https://example.com/a.jpg"], platforms: ["linkedin", "facebook"], platformOverrides: {} };
+    expect((await app.inject({ method: "POST", url: `/drafts/${post.id}`, headers: auth, payload: unchanged })).statusCode).toBe(200);
+    expect((await app.inject({ method: "POST", url: "/schedule", headers: auth, payload: { id: post.id, scheduledFor: original, ...unchanged } })).statusCode).toBe(201);
+    const conflict = await app.inject({ method: "POST", url: "/schedule", headers: auth, payload: { id: post.id, scheduledFor: next, ...unchanged, text: "changed" } });
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.json().post).toMatchObject({ status: "scheduled", text: "hello", scheduledFor: original });
+    expect((await app.inject({ method: "POST", url: `/drafts/${post.id}`, headers: auth, payload: { text: "changed" } })).statusCode).toBe(409);
+    const retry = await app.inject({ method: "POST", url: `/posts/${post.id}/publish`, headers: auth, payload: unchanged });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json().results).toMatchObject([{ platform: "facebook", status: "published" }]);
+    await app.close();
+  });
+
   it.each(["update", "schedule", "publish"] as const)("validates the latest state at %s and returns 400", async (operation) => {
     const repository = createMemoryPostRepository();
     const post = await repository.create({ text: "short", platforms: ["linkedin"] });
@@ -87,6 +180,73 @@ describe("authentication", () => {
     expect((await app.inject({ url: "/posts" })).statusCode).toBe(200);
     expect((await app.inject({ url: "/auth/session" })).json()).toEqual({ required: false, authenticated: true });
     expect((await app.inject({ method: "POST", url: "/auth/session", payload: { token: "x" } })).statusCode).toBe(400);
+  });
+});
+
+describe("reconciling unconfirmed attempts", () => {
+  it("finalizes only current confirmed targets without invoking a publisher", async () => {
+    const repository = createMemoryPostRepository();
+    const accounts = createMemoryAccountRepository();
+    const publish = vi.fn(async () => { throw new DOMException("timed out", "TimeoutError"); });
+    const app = await setup({ posts: repository, accounts, publisher: { ...createPublisher(accounts, { mockMode: true }), publish } });
+    const post = await repository.create({ text: "hello", platforms: ["linkedin"] });
+    const send = (id: string) => app.inject({ method: "POST", url: `/posts/${id}/finalize`, headers: auth });
+    expect((await send("missing-post")).statusCode).toBe(404);
+    expect((await send(post.id)).statusCode).toBe(409);
+    const attempted = await repository.publishNow(post.id, { publish });
+    const token = attempted!.post.attempts![0]!.reconciliationToken!;
+    expect((await send(post.id)).statusCode).toBe(409);
+    await repository.reconcile(post.id, "linkedin", { outcome: "published", expectedAttempt: token, externalPostId: "confirmed" });
+
+    await repository.update(post.id, { platforms: ["linkedin", "facebook"] });
+    const edited = await repository.get(post.id);
+    expect(edited).toMatchObject({ status: "failed", platforms: ["linkedin"] });
+    const stale = await send(post.id);
+    expect(stale.statusCode).toBe(200);
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(stale.json()).toMatchObject({ post: { status: "published" }, results: [] });
+    expect(stale.json().post).not.toHaveProperty("lastError");
+    expect((await send(post.id)).statusCode).toBe(409);
+    expect(publish).toHaveBeenCalledTimes(1);
+    await app.close();
+  });
+
+  it("reports stateless ambiguous timeouts as unknown rather than a definite failure", async () => {
+    const accounts = createMemoryAccountRepository();
+    const publisher = createPublisher(accounts, { mockMode: true });
+    const app = await setup({
+      accounts,
+      publisher: { ...publisher, publish: async () => { throw new DOMException("timed out", "TimeoutError"); } },
+    });
+    const response = await app.inject({ method: "POST", url: "/publish", headers: auth, payload: { text: "hello", platforms: ["linkedin"] } });
+    expect(response.json()).toMatchObject([{ platform: "linkedin", status: "unknown" }]);
+    await app.close();
+  });
+
+  it("validates the request and passes a specific attempt to the repository", async () => {
+    const repository = createMemoryPostRepository();
+    const reconcile = vi.fn<PostRepository["reconcile"]>()
+      .mockResolvedValueOnce("reconciled")
+      .mockResolvedValueOnce("conflict")
+      .mockResolvedValueOnce("not_found");
+    const app = await setup({ posts: { ...repository, reconcile } });
+    const url = "/posts/12345678/reconcile/linkedin";
+    const send = (payload: object, headers = auth) => app.inject({ method: "POST", url, headers, payload });
+
+    expect((await send({ outcome: "resend", expectedAttempt: "attempt-1" }, {})).statusCode).toBe(401);
+    expect((await send({ outcome: "resend" })).statusCode).toBe(400);
+    expect((await send({ outcome: "published", expectedAttempt: "attempt-1" })).statusCode).toBe(400);
+    expect((await send({ outcome: "resend", expectedAttempt: "attempt-1", externalPostId: "id" })).statusCode).toBe(400);
+    for (const externalPostId of ["", "   ", "id\u0000value", "id\u001fvalue", "x".repeat(201)]) {
+      expect((await send({ outcome: "published", expectedAttempt: "attempt-1", externalPostId })).statusCode).toBe(400);
+    }
+    expect(reconcile).not.toHaveBeenCalled();
+    expect((await send({ outcome: "published", expectedAttempt: "attempt-1", externalPostId: "v_pub_url~v2.123456789" })).json()).toEqual({ reconciled: true });
+    expect(reconcile).toHaveBeenCalledWith("12345678", "linkedin", { outcome: "published", expectedAttempt: "attempt-1", externalPostId: "v_pub_url~v2.123456789" });
+    expect((await send({ outcome: "resend", expectedAttempt: "attempt-1" })).statusCode).toBe(409);
+    expect((await send({ outcome: "resend", expectedAttempt: "attempt-1" })).statusCode).toBe(404);
+    expect((await app.inject({ method: "POST", url: "/posts/12345678/reconcile/not-a-platform", headers: auth, payload: {} })).statusCode).toBe(400);
+    await app.close();
   });
 });
 

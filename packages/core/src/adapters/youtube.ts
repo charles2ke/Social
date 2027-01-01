@@ -1,8 +1,11 @@
-import { PlatformApiError } from "../http.js";
+import { parseResponseJson, PlatformApiError } from "../http.js";
+import { beforePublish } from "../publish-error.js";
 import type { PlatformSpec } from "./base.js";
 
 const API = "https://www.googleapis.com/youtube/v3";
 const UPLOAD = "https://www.googleapis.com/upload/youtube/v3/videos";
+const DEFAULT_UPLOAD_TIMEOUT_MS = 30 * 60_000;
+const MAX_ABORT_TIMEOUT_MS = 2_147_483_647;
 
 /** Default cap on a video downloaded for upload; `MEDIA_MAX_DOWNLOAD_BYTES` overrides it. */
 const DEFAULT_MAX_VIDEO_BYTES = 256 * 1024 * 1024;
@@ -40,33 +43,42 @@ export const youtubeSpec: PlatformSpec = {
   async publish(ctx, post) {
     const source = post.media[0]?.url;
     if (!source) throw new Error("YouTube requires a video URL to upload");
+    const rawUploadTimeout = ctx.env.YOUTUBE_UPLOAD_TIMEOUT_MS?.trim();
+    const uploadTimeoutMs = rawUploadTimeout ? Number(rawUploadTimeout) : DEFAULT_UPLOAD_TIMEOUT_MS;
+    if (!Number.isInteger(uploadTimeoutMs) || uploadTimeoutMs < 1 || uploadTimeoutMs > MAX_ABORT_TIMEOUT_MS) {
+      throw new Error(`YOUTUBE_UPLOAD_TIMEOUT_MS must be a whole number between 1 and ${MAX_ABORT_TIMEOUT_MS} milliseconds`);
+    }
     const maxBytes = Number.parseInt(ctx.env.MEDIA_MAX_DOWNLOAD_BYTES ?? "", 10);
-    const file = await ctx.download(source, { maxBytes: maxBytes > 0 ? maxBytes : DEFAULT_MAX_VIDEO_BYTES });
+    const file = await beforePublish(() => ctx.download(source, { maxBytes: maxBytes > 0 ? maxBytes : DEFAULT_MAX_VIDEO_BYTES }));
     if (file.contentType && !uploadableType.test(file.contentType)) {
       throw new Error(`The media to upload is not a video (content-type ${file.contentType.slice(0, 100)})`);
     }
     const authorization = ["Bearer", ctx.token.accessToken].join(" ");
     const [title, ...rest] = post.text.split("\n");
-    const start = await ctx.fetch(`${UPLOAD}?uploadType=resumable&part=snippet,status`, {
-      method: "POST",
-      headers: { Authorization: authorization, "Content-Type": "application/json", "X-Upload-Content-Type": "video/*" },
-      body: JSON.stringify({
-        snippet: { title: title.slice(0, 100), description: rest.join("\n") },
-        status: { privacyStatus: ctx.env.YOUTUBE_PRIVACY_STATUS ?? "private" },
-      }),
+    const session = await beforePublish(async () => {
+      const start = await ctx.fetch(`${UPLOAD}?uploadType=resumable&part=snippet,status`, {
+        method: "POST",
+        headers: { Authorization: authorization, "Content-Type": "application/json", "X-Upload-Content-Type": "video/*" },
+        body: JSON.stringify({
+          snippet: { title: title.slice(0, 100), description: rest.join("\n") },
+          status: { privacyStatus: ctx.env.YOUTUBE_PRIVACY_STATUS ?? "private" },
+        }),
+      });
+      if (!start.ok) throw new PlatformApiError("youtube", start.status, await start.text());
+      const location = start.headers.get("location");
+      if (!location) throw new Error("YouTube did not return a resumable upload session");
+      return location;
     });
-    if (!start.ok) throw new PlatformApiError("youtube", start.status, await start.text());
-    const session = start.headers.get("location");
-    if (!session) throw new Error("YouTube did not return a resumable upload session");
 
     const upload = await ctx.fetch(session, {
       method: "PUT",
       headers: { Authorization: authorization, "Content-Type": file.contentType ?? "video/*" },
+      timeoutMs: uploadTimeoutMs,
       body: file.bytes,
     });
     const body = await upload.text();
     if (!upload.ok) throw new PlatformApiError("youtube", upload.status, body);
-    const video = JSON.parse(body) as { id?: string };
+    const video = parseResponseJson<{ id?: string }>(body);
     if (!video.id) throw new Error("YouTube did not return a video id");
     return { platformPostId: video.id, url: `https://www.youtube.com/watch?v=${video.id}`, publishedAt: new Date() };
   },

@@ -124,6 +124,8 @@ describe("YouTube uploads", () => {
     const download: Downloader = async (url, options) => { requested.push({ url, maxBytes: options.maxBytes }); return { bytes: new Uint8Array([1, 2, 3]), contentType: "video/mp4" }; };
     const result = await createAdapters({ env: youtubeEnv, fetch: doFetch, download }).youtube.publish({ accessToken: "t" }, post);
     expect(requested).toEqual([{ url: "https://cdn.example/clip.mp4", maxBytes: 2048 }]);
+    expect(calls[0]?.init).not.toHaveProperty("timeoutMs");
+    expect(calls[1]?.init).toMatchObject({ timeoutMs: 30 * 60_000 });
     expect(calls[1]!.init?.body).toEqual(new Uint8Array([1, 2, 3]));
     expect(result.platformPostId).toBe("vid-1");
   });
@@ -132,6 +134,33 @@ describe("YouTube uploads", () => {
     const { calls, doFetch } = stubUpload();
     const download: Downloader = async () => ({ bytes: new Uint8Array([1]), contentType: "text/plain" });
     await expect(createAdapters({ env: youtubeEnv, fetch: doFetch, download }).youtube.publish({ accessToken: "t" }, post)).rejects.toThrow(/not a video/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("allows the YouTube upload PUT timeout to be configured", async () => {
+    const { calls, doFetch } = stubUpload();
+    const download: Downloader = async () => ({ bytes: new Uint8Array([1]), contentType: "video/mp4" });
+    await createAdapters({
+      env: { ...youtubeEnv, YOUTUBE_UPLOAD_TIMEOUT_MS: "900000" },
+      fetch: doFetch,
+      download,
+    }).youtube.publish({ accessToken: "t" }, post);
+    expect(calls[1]?.init).toMatchObject({ timeoutMs: 900_000 });
+  });
+
+  it("rejects an invalid YouTube upload timeout before downloading or opening a session", async () => {
+    const { calls, doFetch } = stubUpload();
+    let downloaded = false;
+    const download: Downloader = async () => {
+      downloaded = true;
+      return { bytes: new Uint8Array([1]), contentType: "video/mp4" };
+    };
+    await expect(createAdapters({
+      env: { ...youtubeEnv, YOUTUBE_UPLOAD_TIMEOUT_MS: "2147483648" },
+      fetch: doFetch,
+      download,
+    }).youtube.publish({ accessToken: "t" }, post)).rejects.toThrow(/YOUTUBE_UPLOAD_TIMEOUT_MS.*2147483647/);
+    expect(downloaded).toBe(false);
     expect(calls).toHaveLength(0);
   });
 });

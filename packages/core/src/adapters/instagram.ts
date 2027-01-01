@@ -1,5 +1,6 @@
 import { requireExternalId, type PlatformSpec } from "./base.js";
 import { GRAPH_API, insightValue, metaOAuth, type GraphInsights } from "./meta.js";
+import { beforePublish } from "../publish-error.js";
 
 /**
  * Instagram publishing is a two-step Graph API flow: create a media container,
@@ -35,14 +36,14 @@ export const instagramSpec: PlatformSpec = {
     const userId = encodeURIComponent(requireExternalId(ctx));
     const media = post.media[0];
     if (!media) throw new Error("Instagram requires an image or video URL — its API has no text-only post type");
-    const container = await ctx.request<{ id: string }>(`${GRAPH_API}/${userId}/media`, {
+    const container = await beforePublish(() => ctx.request<{ id: string }>(`${GRAPH_API}/${userId}/media`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         caption: post.text,
         ...(media.kind === "video" ? { video_url: media.url, media_type: "REELS" } : { image_url: media.url }),
       }),
-    });
+    }));
     const published = await ctx.request<{ id: string }>(`${GRAPH_API}/${userId}/media_publish`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

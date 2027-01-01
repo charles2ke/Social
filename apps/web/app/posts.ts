@@ -2,9 +2,11 @@ import { apiUrl } from "./config";
 import type { MediaAttachment } from "./media";
 import { clearSession, sessionToken } from "./session";
 
+export const reconciliationGuideUrl = "https://github.com/charles2ke/Social#scheduling";
+
 /** Mirrors `StoredPost` in apps/api/src/posts.ts. */
 export type PostStatus = "draft" | "scheduled" | "publishing" | "published" | "failed" | "cancelled";
-export type PostAttempt = { platform: string; status: string; externalPostId?: string; error?: string };
+export type PostAttempt = { platform: string; status: string; externalPostId?: string; error?: string; reconciliationToken?: string };
 export type StoredPost = {
   id: string;
   text: string;
@@ -20,11 +22,15 @@ export type StoredPost = {
   /** One entry per platform the post was sent to; `pending` means the outcome was never confirmed. */
   attempts?: PostAttempt[];
 };
-export type PublishResult = { platform: string; status: "published" | "failed"; url?: string; error?: string };
+export type PublishResult = { platform: string; status: "published" | "failed" | "unknown"; url?: string; error?: string };
 export type PublishNowResponse = { post: StoredPost; results: PublishResult[] };
 
 /** Draft, scheduled and failed posts can still be edited, published or cancelled; the rest are in flight or done. */
 export const isEditable = (status: PostStatus) => status === "draft" || status === "scheduled" || status === "failed";
+
+/** Any retained delivery outcome locks the entire saved payload, even for an unselected platform. */
+export const isPayloadLocked = (post: StoredPost) =>
+  post.attempts?.some((attempt) => attempt.status === "pending" || attempt.status === "success") ?? false;
 
 export const statusMeta: Record<PostStatus, { label: string; className: string }> = {
   draft: { label: "Draft", className: "" },
@@ -43,6 +49,10 @@ export const attemptFor = (post: StoredPost, platform: string) => post.attempts?
  */
 export const remainingPlatforms = (post: StoredPost) =>
   post.platforms.filter((platform) => !["success", "pending"].includes(attemptFor(post, platform)?.status ?? ""));
+
+/** A final publish call needs no provider send when every selected platform is confirmed successful. */
+export const canFinalize = (post: StoredPost) =>
+  post.platforms.length > 0 && post.platforms.every((platform) => attemptFor(post, platform)?.status === "success");
 
 /** A non-2xx API reply, carrying the API's message and, for a 409, the post as it currently is. */
 export class ApiError extends Error {

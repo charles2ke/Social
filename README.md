@@ -88,7 +88,7 @@ Scheduler worker (apps/api/src/worker.ts) ─► the same adapters and database,
 
 ## Quick start
 
-Requirements: Node.js 20.19+, 22.13+ or 24+ (CI uses 22), [pnpm](https://pnpm.io) 9, and Docker.
+Requirements: Node.js 22.18 or later in 22.x, 24.x or 26+ (CI uses 22), [pnpm](https://pnpm.io) 9, and Docker.
 
 1. Copy `.env.example` to `.env`, retain `MOCK_MODE=true`, and set
    `ENCRYPTION_KEY` to 64 hex characters (`openssl rand -hex 32`). Leave
@@ -315,12 +315,14 @@ response bodies are JSON.
 | `GET /api/oauth/:platform/start` | Start connecting an account: redirects to the platform's consent screen, or returns `{ url }` when asked for JSON; optional `returnTo` dashboard URL |
 | `GET /api/oauth/:platform/callback` | OAuth callback (authenticated by its signed `state`) |
 | `GET /drafts`, `POST /drafts` | List drafts; save `{ text, media, platforms?, platformOverrides? }` as a draft |
-| `POST /drafts/:id` | Edit a draft, scheduled or failed post in place; fields left out keep their values (409 with the post once it is publishing, published or cancelled). A scheduled post must keep at least one platform and fit their text limits |
+| `POST /drafts/:id` | Edit a draft, scheduled or failed post in place; fields left out keep their values (409 with the post once it is publishing, published or cancelled, or if content changes while attempts are pending or confirmed). A scheduled post must keep at least one platform and fit their text limits |
 | `POST /media/validate` | Per-platform compatibility report for a draft's media |
 | `POST /publish` | Publish without saving a post; returns a per-platform `status` |
 | `POST /schedule` | Queue a post for the worker |
 | `GET /posts`, `GET /posts/:id` | List posts (newest first) and inspect one with its per-platform attempts |
 | `POST /posts/:id/publish` | Publish a saved post now, optionally applying `{ text, media, platforms, platformOverrides }` first; returns `{ post, results }` |
+| `POST /posts/:id/finalize` | Mark a post published only when all current targets have succeeded, without provider requests |
+| `POST /posts/:id/reconcile/:platform` | Record a verified outcome for an unconfirmed attempt, or explicitly authorize a resend |
 | `POST /posts/:id/cancel` | Cancel a draft, scheduled or failed post |
 | `GET /analytics/:platform/:postId` | Metrics for a published post |
 
@@ -417,7 +419,7 @@ or a YouTube post with no video. `GET /platforms` and the MCP
 `list_platforms` tool return those constraints, `POST /media/validate`
 reports per-platform compatibility for a draft (the dashboard uses it to warn
 while you compose), and `POST /publish` returns a per-platform
-`status: "published" | "failed"` instead of failing the whole request.
+`status: "published" | "failed" | "unknown"` instead of failing the whole request.
 
 ## Scheduling
 
@@ -432,10 +434,11 @@ says so.
 
 | Route | Purpose |
 | --- | --- |
-| `POST /schedule` | Queue `{ text, media, platforms, platformOverrides?, scheduledFor }`, or `{ id, platforms, scheduledFor }` for a saved draft, scheduled or failed post — text, media or overrides left out keep their saved values |
+| `POST /schedule` | Queue `{ text, media, platforms, platformOverrides?, scheduledFor }`, or `{ id, platforms, scheduledFor }` for a saved draft, scheduled or failed post — text, media or overrides left out keep their saved values. Content changes conflict (409) while attempts are pending or confirmed; unchanged content may be rescheduled |
 | `GET /posts?status=scheduled` | List posts, optionally filtered by status |
 | `GET /posts/:id` | A post with its per-platform publish attempts and last error |
 | `POST /posts/:id/publish` | Publish a draft, scheduled or failed post now instead of waiting (409 once it is publishing, published or cancelled) |
+| `POST /posts/:id/finalize` | Atomically mark a draft, scheduled or failed post published if all current targets have succeeded; otherwise 409 |
 | `POST /posts/:id/cancel` | Cancel a post that the worker has not claimed yet (409 once it is publishing or published) |
 
 Run the worker with `corepack pnpm --filter @social/api run start:worker`
@@ -459,11 +462,41 @@ worker cannot pick the post up mid-publish, and if the API dies before
 finishing, the expired lease hands the post to the worker. It goes through
 the same per-platform loop, so a retry skips platforms that already
 succeeded, but it is not retried with backoff: if any platform fails, the
-post is marked `FAILED` straight away for you to fix and retry. Requeuing a
-failed post with `POST /schedule` gives it a fresh set of attempts.
+post is marked `FAILED` straight away. Retry it unchanged, or copy it to edit
+when an attempt is pending or confirmed. Requeuing a failed post with
+`POST /schedule` gives it a fresh set of attempts.
 
 Errors stored on a post or an attempt are passed through `redactSecrets`, so
 tokens never reach the database or the API response.
+Outbound provider requests using the default fetch implementation time out
+after two minutes, including response-body reads. A timed-out publish may
+still have succeeded at the provider. Unconfirmed stored attempts are not
+automatically resent. To recover:
+
+1. Make sure the original provider call has ended and check the platform
+   directly for the post. Do not authorize a resend while delivery could
+   still complete.
+2. Read `GET /posts/:id` and copy the pending attempt's
+   `reconciliationToken`. For a confirmed success, call
+   `POST /posts/:id/reconcile/:platform` with
+   `{ "outcome": "published", "expectedAttempt": "<token>", "externalPostId": "<provider post id>" }`.
+   If you have verified it was not delivered and explicitly authorize
+   sending again, use `{ "outcome": "resend", "expectedAttempt": "<token>" }`.
+3. Reconciliation only records the decision; it does not itself publish or
+   change the post's status. A scheduled post may be picked up by the worker
+   immediately; a failed post can be retried or scheduled again. A retry
+   skips confirmed successes. If every selected target succeeded, the dashboard's
+   **Finalize** action (or `POST /posts/:id/finalize`) marks it published without
+   sending to providers. The server checks the current targets atomically and
+   returns 409 with the current post if they no longer all qualify.
+
+The action returns 409 if the post is being published, the attempt is no
+longer pending, or the token no longer identifies that attempt. Re-read the
+post and recheck the platform before deciding again. Stateless `POST /publish`
+has no saved attempt to reconcile; check an unknown outcome at the provider
+before deciding whether to submit it again.
+YouTube resumable video uploads use a separate configurable timeout
+(`YOUTUBE_UPLOAD_TIMEOUT_MS`, default 30 minutes) for the upload PUT.
 
 ## MCP
 
@@ -524,6 +557,25 @@ The screenshots at the top of this README come from the same suite:
 `docs/screenshots/*.png`. It starts its own servers on the default ports
 3000 and 3001, so the Setup page shows the usual URLs.
 
+### Production readiness status
+
+This project is not yet certified enterprise-ready. The following tracks the
+remaining work; a deployment must still follow [`SECURITY.md`](SECURITY.md).
+
+| Area | Status |
+| --- | --- |
+| Dependencies | Direct dependencies are pinned and the lockfile is checked in. Prisma 8 and TypeScript 7 upgrades still require migration and compatibility testing. |
+| Vulnerabilities | CI audits all dependencies at high severity and above. Audit results change over time; review Dependabot alerts as well. |
+| Updates and CI | Dependabot watches npm, Actions, Docker and Docker Compose; CI runs lint, typecheck, tests, builds and Playwright on pushes and PRs. Action and container tags are not digest-pinned. |
+| Tests | Core, API and database tests and Playwright cover main flows. Coverage thresholds are not configured. Four documentation screenshot cases are deliberately skipped unless `DOCS_SCREENSHOTS=1`. |
+| Secrets | Runtime secrets are supplied through environment variables; a full Git history scan and repository secret-scanning settings must be verified by an administrator. Rotate any exposed credentials. |
+| Security | Authentication, validation and security headers are implemented; review repository code-scanning and secret-scanning settings and alerts before deployment. An independent security assessment remains outstanding. |
+| Observability | Health and readiness endpoints and redacted error logs exist; centralized metrics, error tracking and worker health monitoring remain to be configured. |
+| Environments | Configuration and production precautions are documented in `.env.example` and `SECURITY.md`. Separate development, staging and production infrastructure and secret stores remain deployment responsibilities. |
+| Documentation | Setup, architecture, deployment, contribution, security and license guidance is present. |
+| Releases | Frozen-lockfile builds are supported, but a versioned release process, changelog, image digests and reproducible-build verification are still needed. |
+| Reliability | Retries, graceful API shutdown and provider request timeouts exist. Worker shutdown deadlines and load testing remain outstanding. |
+
 ### Deploying the demo to GitHub Pages
 
 `.github/workflows/pages.yml` builds `apps/web` as a static export and
@@ -571,9 +623,8 @@ self-host it for a working install.
 
 ## Contributing, security and license
 
-Issues and pull requests are welcome. Before opening one, run
-`corepack pnpm lint`, `typecheck`, `test` and `build`, and keep changes
-focused. Architectural decisions are recorded in [`docs/adr`](docs/adr).
+Issues and pull requests are welcome; see [`CONTRIBUTING.md`](CONTRIBUTING.md)
+for local checks. Architectural decisions are recorded in [`docs/adr`](docs/adr).
 
 Report vulnerabilities privately as described in
 [`SECURITY.md`](SECURITY.md) — never in a public issue. Never commit real

@@ -1,4 +1,4 @@
-import { ConfigurationError, adapters, type PlatformId, type PostDraft, type PublishResult, type TokenSet } from "@social/core";
+import { ConfigurationError, PrePublishError, adapters, type PlatformId, type PostDraft, type PublishResult, type TokenSet } from "@social/core";
 import { authorizedToken, type AccountRepository, type ConnectedAccount } from "./accounts.js";
 
 export type Publisher = {
@@ -26,6 +26,14 @@ export function createPublisher(repository: AccountRepository, options: { mockMo
   return {
     accountFor,
     tokenFor,
-    publish: async (platform, draft) => adapters[platform].publish(await tokenFor(platform), draft),
+    publish: async (platform, draft) => {
+      let token: TokenSet;
+      try {
+        token = await tokenFor(platform);
+      } catch (error) {
+        throw new PrePublishError(error);
+      }
+      return adapters[platform].publish(token, draft);
+    },
   };
 }
