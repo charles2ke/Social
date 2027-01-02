@@ -4,6 +4,93 @@ import { adminToken, apiOrigin } from "./servers";
 
 test.use({ signedIn: false });
 
+test("shows the composer in the API-free demo without granting API access", async ({ page, request }) => {
+  await page.route(`${apiOrigin}/**`, (route) => route.abort());
+  await page.goto("/");
+
+  await expect(page.getByRole("heading", { name: "Compose once, publish everywhere" })).toBeVisible();
+  await expect(page.getByLabel("Post text")).toBeVisible();
+
+  const response = await request.post(`${apiOrigin}/drafts`, {
+    data: { text: "Unauthenticated demo request", media: [], platforms: ["linkedin"] },
+  });
+  expect(response.status()).toBe(401);
+});
+
+test("drops an expired cached credential and waits to expose admin identity", async ({ page }) => {
+  await page.addInitScript((key) => {
+    window.sessionStorage.setItem(key, JSON.stringify({
+      token: "expired-session",
+      expiresAt: "2000-01-01T00:00:00.000Z",
+    }));
+  }, sessionKey);
+
+  let releaseViewer = () => {};
+  const heldViewer = new Promise<void>((resolve) => { releaseViewer = resolve; });
+  await page.route(`${apiOrigin}/me`, async (route) => {
+    await heldViewer;
+    await route.fulfill({ json: { name: "Admin", role: "admin", approvalRequired: false } });
+  });
+
+  await page.goto("/team");
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+  expect(await page.evaluate((key) => sessionStorage.getItem(key), sessionKey)).toBeNull();
+
+  await page.getByLabel("Admin or access token").fill(adminToken);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("link", { name: /^Team/ })).toHaveCount(0);
+  releaseViewer();
+  await expect(page.getByRole("link", { name: /^Team/ })).toBeVisible();
+});
+
+test("clears retained team credentials when an admin session ends", async ({ page, request, api }) => {
+  const memberName = uniqueText("Editor");
+  let releaseAdd = () => {};
+  try {
+    await page.goto("/team");
+    await page.getByLabel("Admin or access token").fill(adminToken);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await page.getByLabel("Name", { exact: true }).fill(memberName);
+    await page.getByRole("button", { name: "Add member" }).click();
+    const tokenBox = page.getByRole("region", { name: "New access token" });
+    const editorToken = await tokenBox.locator("code").innerText();
+    expect(editorToken).toBeTruthy();
+
+    const heldAdd = new Promise<void>((resolve) => { releaseAdd = resolve; });
+    let startedAdd = () => {};
+    const pendingAdd = new Promise<void>((resolve) => { startedAdd = resolve; });
+    await page.route(`${apiOrigin}/members`, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      startedAdd();
+      await heldAdd;
+      await route.fulfill({ json: { member: { id: "late", name: "Late", role: "editor" }, token: "member_secret_late" } });
+    });
+    await page.getByLabel("Name", { exact: true }).fill("Late");
+    await page.getByRole("button", { name: "Add member" }).click();
+    await pendingAdd;
+    const { token } = await page.evaluate((key) => JSON.parse(sessionStorage.getItem(key) ?? "{}") as { token: string }, sessionKey);
+    expect((await request.post(`${apiOrigin}/auth/logout`, { headers: { Authorization: ["Bearer", token].join(" ") } })).ok()).toBeTruthy();
+    await page.evaluate(() => window.dispatchEvent(new Event("social:session")));
+    const dialog = page.getByRole("dialog", { name: "Sign in again" });
+    await expect(dialog).toBeVisible();
+    await expect(page.locator("body")).not.toContainText(editorToken);
+    await page.route(`${apiOrigin}/me`, (route) => route.fulfill({ status: 500, json: { error: "unavailable" } }));
+    await dialog.getByLabel("Admin or access token").fill(editorToken);
+    await dialog.getByRole("button", { name: "Sign in" }).click();
+    await expect(dialog).toBeHidden();
+    releaseAdd();
+    await expect(page.getByText("Only the admin can manage the team.")).toBeVisible();
+    await expect(page.locator("body")).not.toContainText(editorToken);
+    await expect(page.locator("body")).not.toContainText("member_secret_late");
+  } finally {
+    releaseAdd();
+    const members = await (await api.get("/members")).json() as { id: string; name: string }[];
+    for (const member of members.filter(({ name }) => name === memberName)) {
+      expect((await api.post(`/members/${member.id}/remove`, { data: {} })).ok()).toBeTruthy();
+    }
+  }
+});
+
 test("keeps theme colors and shared button styles after CSS compilation", async ({ page }) => {
   await page.emulateMedia({ colorScheme: "light" });
   await page.goto("/");
@@ -35,12 +122,12 @@ test("signs in with the admin token, keeps only a session in the browser, and si
   await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
   await expect(page.getByLabel("Post text")).toHaveCount(0);
 
-  await page.getByLabel("Admin token").fill("not-the-admin-token");
+  await page.getByLabel("Admin or access token").fill("not-the-admin-token");
   await page.getByRole("button", { name: "Sign in" }).click();
-  await expect(page.locator("form").getByRole("alert")).toHaveText("That admin token is not right.");
+  await expect(page.locator("form").getByRole("alert")).toHaveText("That token is not right.");
   await snap(page, "sign-in");
 
-  await page.getByLabel("Admin token").fill(adminToken);
+  await page.getByLabel("Admin or access token").fill(adminToken);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByLabel("Post text")).toBeVisible();
   const stored = await page.evaluate(() =>
@@ -63,7 +150,7 @@ test("signs in with the admin token, keeps only a session in the browser, and si
 
 test("signs out locally even when logout never responds", async ({ page }) => {
   await page.goto("/");
-  await page.getByLabel("Admin token").fill(adminToken);
+  await page.getByLabel("Admin or access token").fill(adminToken);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByLabel("Post text")).toBeVisible();
 
@@ -84,7 +171,7 @@ test("signs out locally even when logout never responds", async ({ page }) => {
     await expect(page.getByLabel("Post text")).toHaveCount(0);
     expect(await page.evaluate((key) => sessionStorage.getItem(key), sessionKey)).toBeNull();
 
-    await page.getByLabel("Admin token").fill(adminToken);
+    await page.getByLabel("Admin or access token").fill(adminToken);
     await page.getByRole("button", { name: "Sign in" }).click();
     await expect(page.getByLabel("Post text")).toBeVisible();
     releaseLogout();
@@ -98,7 +185,7 @@ test("signs out locally even when logout never responds", async ({ page }) => {
 
 test("asks to sign in again when the session ends, without losing unsaved work", async ({ page, request }) => {
   await page.goto("/");
-  await page.getByLabel("Admin token").fill(adminToken);
+  await page.getByLabel("Admin or access token").fill(adminToken);
   await page.getByRole("button", { name: "Sign in" }).click();
   const text = uniqueText("Written before the session ended");
   await page.getByLabel("Post text").fill(text);
@@ -112,7 +199,7 @@ test("asks to sign in again when the session ends, without losing unsaved work",
   await expect(dialog).toBeVisible();
   await expect(dialog).toHaveJSProperty("open", true);
   expect(await dialog.evaluate((element) => element.matches(":modal"))).toBe(true);
-  await expect(dialog.getByLabel("Admin token")).toBeFocused();
+  await expect(dialog.getByLabel("Admin or access token")).toBeFocused();
   await snap(page, "sign-in-again");
   await page.locator("header a").first().evaluate((element: HTMLElement) => element.focus());
   expect(await dialog.evaluate((element) => element.contains(document.activeElement))).toBe(true);
@@ -121,7 +208,7 @@ test("asks to sign in again when the session ends, without losing unsaved work",
   await page.mouse.click(postsLink!.x + postsLink!.width / 2, postsLink!.y + postsLink!.height / 2);
   await expect(page).toHaveURL("/");
   await expect(dialog).toBeVisible();
-  await dialog.getByLabel("Admin token").fill("wrong-token");
+  await dialog.getByLabel("Admin or access token").fill("wrong-token");
   for (const key of ["Tab", "Tab", "Tab", "Shift+Tab", "Shift+Tab", "Shift+Tab"]) {
     await page.keyboard.press(key);
     expect(await dialog.evaluate((element) => document.activeElement === document.body || element.contains(document.activeElement))).toBe(true);
@@ -129,10 +216,10 @@ test("asks to sign in again when the session ends, without losing unsaved work",
   await page.keyboard.press("Escape");
   await expect(dialog).toBeVisible();
   await dialog.getByRole("button", { name: "Sign in" }).click();
-  await expect(dialog.getByRole("alert")).toHaveText("That admin token is not right.");
+  await expect(dialog.getByRole("alert")).toHaveText("That token is not right.");
   await page.keyboard.press("Escape");
   await expect(dialog).toBeVisible();
-  await dialog.getByLabel("Admin token").fill(adminToken);
+  await dialog.getByLabel("Admin or access token").fill(adminToken);
   await dialog.getByRole("button", { name: "Sign in" }).click();
   await expect(dialog).toBeHidden();
   await expect(page.getByLabel("Post text")).toHaveValue(text);

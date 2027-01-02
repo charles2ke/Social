@@ -7,6 +7,7 @@ export type ConnectedAccount = {
   platform: PlatformId;
   name: string;
   externalId: string;
+  requiresReconnect: boolean;
   tokenExpiresAt?: string;
 };
 
@@ -14,6 +15,7 @@ type StoredToken = { token: TokenSet; revision: string };
 
 export interface AccountRepository {
   list(): Promise<ConnectedAccount[]>;
+  get(accountId: string): Promise<ConnectedAccount | undefined>;
   findByPlatform(platform: PlatformId): Promise<ConnectedAccount | undefined>;
   connect(platform: PlatformId, profile: Profile, token: TokenSet): Promise<ConnectedAccount>;
   readToken(accountId: string): Promise<StoredToken | undefined>;
@@ -31,6 +33,9 @@ export function createMemoryAccountRepository(): AccountRepository {
     async list() {
       return [...accounts.values()];
     },
+    async get(accountId) {
+      return accounts.get(accountId);
+    },
     async findByPlatform(platform) {
       return [...accounts.values()].find((account) => account.platform === platform);
     },
@@ -41,6 +46,7 @@ export function createMemoryAccountRepository(): AccountRepository {
         platform,
         name: profile.name,
         externalId: profile.id,
+        requiresReconnect: false,
         tokenExpiresAt: token.expiresAt?.toISOString(),
       };
       accounts.set(id, account);
@@ -85,11 +91,12 @@ export async function createPrismaAccountRepository(options: { prisma?: PrismaCl
   const { getPrismaClient }: PrismaModule = await import("@social/db");
   const prisma = options.prisma ?? getPrismaClient();
 
-  const toAccount = (row: { id: string; platform: string; displayName: string; externalId: string; token?: { expiresAt: Date | null } | null }): ConnectedAccount => ({
+  const toAccount = (row: { id: string; platform: string; displayName: string; externalId: string; requiresReconnect: boolean; token?: { expiresAt: Date | null } | null }): ConnectedAccount => ({
     id: row.id,
     platform: toPlatformId(row.platform),
     name: row.displayName,
     externalId: row.externalId,
+    requiresReconnect: row.requiresReconnect,
     tokenExpiresAt: row.token?.expiresAt?.toISOString(),
   });
 
@@ -100,11 +107,17 @@ export async function createPrismaAccountRepository(options: { prisma?: PrismaCl
       const rows = await prisma.account.findMany({ where: connected, include: { token: true }, orderBy: { createdAt: "asc" } });
       return rows.map(toAccount);
     },
+    async get(accountId) {
+      const row = await prisma.account.findFirst({ where: { id: accountId, ...connected }, include: { token: true } });
+      return row ? toAccount(row) : undefined;
+    },
     async findByPlatform(platform) {
       const row = await prisma.account.findFirst({
         where: { platform: toEnum(platform), ...connected },
         include: { token: true },
-        orderBy: { createdAt: "asc" },
+        // A Page reauthorization can have a different id from the legacy user.
+        // Keep the old row for history, but resolve new publishes to the Page.
+        orderBy: platform === "facebook" ? [{ requiresReconnect: "asc" }, { createdAt: "asc" }] : { createdAt: "asc" },
       });
       return row ? toAccount(row) : undefined;
     },
@@ -124,6 +137,7 @@ export async function createPrismaAccountRepository(options: { prisma?: PrismaCl
         },
         update: {
           displayName: profile.name,
+          ...(platform === "facebook" ? { requiresReconnect: false } : {}),
           token: { upsert: { create: encrypted, update: encrypted } },
         },
         include: { token: true },
@@ -179,15 +193,29 @@ export async function createAccountRepository(): Promise<AccountRepository> {
 export async function authorizedToken(
   repository: AccountRepository,
   account: ConnectedAccount,
-  refresh: (token: TokenSet) => Promise<TokenSet>,
+  refresh: (token: TokenSet, signal?: AbortSignal) => Promise<TokenSet>,
+  options: {
+    signal?: AbortSignal;
+    trackOperation?: <T>(operation: Promise<T>) => Promise<T>;
+  } = {},
 ): Promise<TokenSet> {
-  const stored = await repository.readToken(account.id);
+  const trackOperation = options.trackOperation ?? ((operation) => operation);
+  const checkCancelled = () => {
+    if (options.signal?.aborted) {
+      throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Credential refresh cancelled");
+    }
+  };
+  checkCancelled();
+  const stored = await trackOperation(repository.readToken(account.id));
+  checkCancelled();
   if (!stored) throw new Error(`No stored token for the connected ${account.platform} account`);
   const { token, revision } = stored;
   if (!isExpired(token)) return token;
-  const refreshed = await refresh(token);
+  const refreshed = await refresh(token, options.signal);
+  checkCancelled();
   if (refreshed.accessToken !== token.accessToken || refreshed.expiresAt !== token.expiresAt) {
-    await repository.writeToken(account.id, refreshed, revision);
+    await trackOperation(repository.writeToken(account.id, refreshed, revision));
   }
+  checkCancelled();
   return refreshed;
 }

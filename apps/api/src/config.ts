@@ -14,6 +14,10 @@ export type ApiConfig = {
   /** The dashboard's public URL: where a browser lands after connecting an account when it gave no `returnTo`. */
   dashboardUrl?: string;
   oauthStateSecret: string;
+  /** Requires approval even before anyone joins the team; with team members it is always required. */
+  requireApproval: boolean;
+  /** How often each recent post's analytics are stored; 0 disables it. */
+  analyticsIntervalMs: number;
   bodyLimit: number;
   rateLimit: number;
   callbackRateLimit: number;
@@ -70,6 +74,8 @@ export function loadConfig(env: Env = process.env): ApiConfig {
     dashboardUrl,
     // Without ADMIN_TOKEN (mock mode only) a per-process key still makes state unforgeable.
     oauthStateSecret: stringEnv(env, "OAUTH_STATE_SECRET") ?? adminToken ?? randomBytes(32).toString("hex"),
+    requireApproval: env.REQUIRE_APPROVAL?.trim() === "true",
+    analyticsIntervalMs: numberEnv(env, "ANALYTICS_SNAPSHOT_HOURS", 24, { min: 0, max: 24 * 30 }) * 3_600_000,
     bodyLimit: numberEnv(env, "API_BODY_LIMIT", 1_048_576, { min: 1024, integer: true }),
     rateLimit: numberEnv(env, "API_RATE_LIMIT", 300, { min: 1, integer: true }),
     callbackRateLimit: numberEnv(env, "OAUTH_CALLBACK_RATE_LIMIT", 20, { min: 1, integer: true }),

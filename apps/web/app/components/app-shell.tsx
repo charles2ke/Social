@@ -2,13 +2,18 @@
 import Link from "next/link";
 import { useSelectedLayoutSegments } from "next/navigation";
 import { useState } from "react";
-import { HomeIcon, ListIcon, MenuIcon, SetupIcon } from "../icons";
+import { CalendarIcon, ChartIcon, HomeIcon, ListIcon, MenuIcon, SetupIcon, UsersIcon } from "../icons";
 import { SessionGate, useSession } from "./session-gate";
 import { ThemeToggle } from "./theme";
+import { ConnectionWarning } from "./connection-warning";
+import { useViewerSource, ViewerContext } from "./viewer";
 
 const links = [
   { href: "/", segment: null, label: "Composer", description: "Write and publish", Icon: HomeIcon },
   { href: "/posts", segment: "posts", label: "Posts", description: "Drafts, queue & history", Icon: ListIcon },
+  { href: "/calendar", segment: "calendar", label: "Calendar", description: "Plan and reschedule", Icon: CalendarIcon },
+  { href: "/analytics", segment: "analytics", label: "Analytics", description: "Trends and export", Icon: ChartIcon },
+  { href: "/team", segment: "team", label: "Team", description: "Roles and approvals", Icon: UsersIcon, adminOnly: true },
   { href: "/setup", segment: "setup", label: "Setup", description: "Connect platforms", Icon: SetupIcon },
 ];
 
@@ -19,10 +24,12 @@ export function AppShell({ children }: Readonly<{ children: React.ReactNode }>) 
   const current = segments[0] ?? null;
   const session = useSession();
   const { state } = session;
+  const viewerSource = useViewerSource(state.kind);
+  const { viewer } = viewerSource;
 
   const nav = (
     <nav className="flex flex-col gap-1" aria-label="Primary">
-      {links.map(({ href, segment, label, description, Icon }) => {
+      {links.filter((link) => !link.adminOnly || (viewer.resolved && viewer.role === "admin")).map(({ href, segment, label, description, Icon }) => {
         const active = current === segment;
         return (
           <Link
@@ -65,6 +72,11 @@ export function AppShell({ children }: Readonly<{ children: React.ReactNode }>) 
           </Link>
           <span className="badge hidden sm:inline-flex">Self-hosted</span>
           <div className="ml-auto flex items-center gap-2">
+            {state.kind === "signed-in" && viewer.resolved && viewer.role !== "admin" ? (
+              <span className="badge">
+                {viewer.name} · {viewer.role}
+              </span>
+            ) : null}
             {state.kind === "signed-in" ? (
               <button
                 type="button"
@@ -88,7 +100,12 @@ export function AppShell({ children }: Readonly<{ children: React.ReactNode }>) 
           <div id="primary-nav" className={`mb-6 card p-3 md:hidden ${open ? "" : "hidden"}`}>
             {nav}
           </div>
-          <SessionGate session={session}>{children}</SessionGate>
+          <ViewerContext.Provider value={viewerSource}>
+            <SessionGate session={session}>
+              <ConnectionWarning refreshKey={current ?? "/"} enabled={state.kind === "signed-in" || state.kind === "open"} />
+              {children}
+            </SessionGate>
+          </ViewerContext.Provider>
         </div>
       </div>
     </div>

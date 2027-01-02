@@ -5,6 +5,7 @@ import { buildAuthorizeUrl, exchangeAuthorizationCode, type Env, type OAuthSpec,
 import { normalizeMedia, validateMedia } from "../media.js";
 import { validateText } from "../text.js";
 import {
+  type AnalyticsOptions,
   type Capabilities,
   type MediaAttachment,
   type MediaConstraints,
@@ -14,7 +15,9 @@ import {
   type PostDraft,
   type PostRef,
   type Profile,
+  type PublishOptions,
   type PublishResult,
+  type RefreshOptions,
   type TextConstraints,
   type TokenSet,
   UnsupportedOperation,
@@ -24,6 +27,7 @@ export type AdapterContext = {
   platform: PlatformId;
   token: TokenSet;
   env: Env;
+  signal?: AbortSignal;
   /** Bearer-authenticated JSON request against the platform's API. */
   request<T>(url: string, init?: RequestInit): Promise<T>;
   fetch: FetchLike;
@@ -67,7 +71,18 @@ export function requireEnv(ctx: AdapterContext, name: string): string {
   return value;
 }
 
+/** Default cap on media downloaded for upload; `MEDIA_MAX_DOWNLOAD_BYTES` overrides it. */
+const DEFAULT_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
+
+export function maxDownloadBytes(env: Env): number {
+  const configured = Number.parseInt(env.MEDIA_MAX_DOWNLOAD_BYTES ?? "", 10);
+  return configured > 0 ? configured : DEFAULT_MAX_DOWNLOAD_BYTES;
+}
+
 const mockMode = (env: Env) => env.MOCK_MODE === "true";
+const throwIfAborted = (signal?: AbortSignal) => {
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException("The operation was aborted", "AbortError");
+};
 
 export class ApiAdapter implements PlatformAdapter {
   readonly id: PlatformId;
@@ -93,21 +108,29 @@ export class ApiAdapter implements PlatformAdapter {
     return this.deps.fetch ?? defaultFetch;
   }
 
-  private context(token: TokenSet): AdapterContext {
+  private context(token: TokenSet, signal?: AbortSignal): AdapterContext {
     const platform = this.id;
-    const doFetch = this.fetch;
+    const fetch = this.fetch;
+    const doFetch: FetchLike = (input, init = {}) => {
+      throwIfAborted(signal);
+      return fetch(input, { ...init, ...(signal && init.signal === undefined ? { signal } : {}) });
+    };
     const authorization = ["Bearer", token.accessToken].join(" ");
     return {
       platform,
       token,
       env: this.env,
+      ...(signal ? { signal } : {}),
       fetch: doFetch,
       download: this.deps.download ?? downloadMedia,
-      request: <T>(url: string, init: RequestInit = {}) =>
-        requestJson<T>(platform, doFetch, url, {
+      request: <T>(url: string, init: RequestInit = {}) => {
+        throwIfAborted(signal);
+        return requestJson<T>(platform, doFetch, url, {
           ...init,
+          ...(signal && init.signal === undefined ? { signal } : {}),
           headers: { Authorization: authorization, Accept: "application/json", ...init.headers },
-        }),
+        });
+      },
     };
   }
 
@@ -131,9 +154,10 @@ export class ApiAdapter implements PlatformAdapter {
     return exchangeAuthorizationCode(this.id, this.oauth(), this.env, this.fetch, code);
   }
 
-  async refreshToken(token: TokenSet): Promise<TokenSet> {
+  async refreshToken(token: TokenSet, options: RefreshOptions = {}): Promise<TokenSet> {
+    throwIfAborted(options.signal);
     if (mockMode(this.env)) return { ...token, expiresAt: new Date(Date.now() + 3_600_000) };
-    return refreshAccessToken(this.id, this.oauth(), this.env, this.fetch, token);
+    return refreshAccessToken(this.id, this.oauth(), this.env, this.context(token, options.signal).fetch, token);
   }
 
   async getProfile(token: TokenSet): Promise<Profile> {
@@ -142,7 +166,7 @@ export class ApiAdapter implements PlatformAdapter {
     return this.spec.getProfile(this.context(token));
   }
 
-  async publish(token: TokenSet, post: PostDraft): Promise<PublishResult> {
+  async publish(token: TokenSet, post: PostDraft, options: PublishOptions = {}): Promise<PublishResult> {
     if (this.spec.publishUnsupported) throw new UnsupportedOperation(this.id, "publishing", this.spec.publishUnsupported);
     const draft = { ...post, ...(post.perPlatformOverrides?.[this.id] ?? {}) };
     const media = normalizeMedia(draft);
@@ -151,13 +175,14 @@ export class ApiAdapter implements PlatformAdapter {
     validateText(this.id, this.textConstraints, draft.text);
     if (mockMode(this.env)) return { platformPostId: `${this.id}-${randomUUID()}`, publishedAt: new Date() };
     if (!this.spec.publish) throw new UnsupportedOperation(this.id, "publishing until its API client is configured");
-    return this.spec.publish(this.context(token), { ...draft, media });
+    return this.spec.publish(this.context(token, options.signal), { ...draft, media });
   }
 
-  async getAnalytics(token: TokenSet, ref: PostRef): Promise<Metrics> {
+  async getAnalytics(token: TokenSet, ref: PostRef, options: AnalyticsOptions = {}): Promise<Metrics> {
+    throwIfAborted(options.signal);
     if (!this.capabilities.analytics) throw new UnsupportedOperation(this.id, "analytics");
     if (mockMode(this.env)) return { impressions: 0, engagements: 0, likes: 0, comments: 0 };
     if (!this.spec.getAnalytics) throw new UnsupportedOperation(this.id, "analytics until its API client is configured");
-    return this.spec.getAnalytics(this.context(token), ref);
+    return this.spec.getAnalytics(this.context(token, options.signal), ref);
   }
 }

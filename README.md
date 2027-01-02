@@ -15,8 +15,9 @@ publishing does nothing.
 | **Posts** | **Setup** |
 | ![Posts page with a draft, a scheduled, a failed and a published post](docs/screenshots/posts.png) | ![Setup page listing every platform with a Connect button](docs/screenshots/setup.png) |
 
-The dashboard has three pages — **Composer** (`/`), **Posts** (`/posts`) and
-**Setup** (`/setup`) — with light, dark and system themes selectable from the
+The dashboard has six pages — **Composer** (`/`), **Posts** (`/posts`),
+**Calendar** (`/calendar`), **Analytics** (`/analytics`), **Team** (`/team`,
+admin only) and **Setup** (`/setup`) — with light, dark and system themes selectable from the
 header. Composer writes the post, attaches media by URL (with previews and
 live per-platform compatibility warnings), picks the target platforms,
 optionally customizes the text per platform with live character counts
@@ -24,7 +25,10 @@ against each platform's limit, and publishes immediately, saves a draft, or
 queues the post for a date and time you choose. Posts lists drafts, the
 publishing queue and history with each platform's outcome: open a post in the
 composer to edit it, publish it now, retry the platforms that failed, or
-cancel it. Setup shows whether the API is reachable, the install commands, the
+cancel it. Calendar shows a week or month of drafts, scheduled and published
+posts, reschedules them by dragging, and imports a CSV of posts. Analytics
+charts each platform's numbers over time and exports them. Team adds editors
+and reviewers. Setup shows whether the API is reachable, the install commands, the
 OAuth callback URL to register, and a card per platform with its required
 environment variables, its connection status, and **Connect** /
 **Disconnect** buttons. When the API has an `ADMIN_TOKEN`, the dashboard
@@ -44,6 +48,14 @@ first asks for it and trades it for a short-lived session (see
   every post with each platform's result. Edit, publish or cancel anything
   that hasn't gone out; retrying a partly failed post skips the platforms
   that already succeeded.
+- **Calendar and bulk scheduling** — see a week or month at a glance, drag a
+  post to another day, and schedule up to 200 posts from one CSV file that is
+  checked in full before anything is queued.
+- **Team roles and approvals** — editors write, reviewers approve or ask for
+  changes, and nothing unapproved can be scheduled or published. Every post
+  keeps a history of who did what.
+- **Analytics history** — the API stores regular snapshots of each published
+  post's metrics; chart the trend and export it as CSV.
 - **Media validation up front** — attachments are checked against each
   platform's constraints before anything is sent.
 - **Encrypted credentials** — OAuth tokens are AES-256-GCM encrypted at rest,
@@ -73,6 +85,8 @@ first asks for it and trades it for a short-lived session (see
 - [Database](#database)
 - [Images and videos](#images-and-videos)
 - [Scheduling](#scheduling)
+- [Team and approvals](#team-and-approvals)
+- [Analytics history](#analytics-history)
 - [MCP](#mcp)
 - [Development](#development)
 - [Troubleshooting](#troubleshooting)
@@ -193,8 +207,11 @@ them, including per-platform OAuth credentials. The ones that matter most:
 | `OAUTH_STATE_SECRET` | `ADMIN_TOKEN`, else a random key per process | HMAC key signing the OAuth `state` value |
 | `API_RATE_LIMIT`, `SESSION_RATE_LIMIT`, `OAUTH_CALLBACK_RATE_LIMIT` | `300`, `10`, `20` | Requests per minute per client IP: overall, sign-in attempts, and the OAuth callback |
 | `API_BODY_LIMIT` | `1048576` | Largest request body the API accepts, in bytes |
+| `REQUIRE_APPROVAL` | `false` | Require approval before scheduling or publishing even without team members (with members it is always required) |
+| `ANALYTICS_SNAPSHOT_HOURS` | `24` | Hours between automatic analytics snapshots; `0` turns them off |
+| `MEDIA_MAX_DOWNLOAD_BYTES` | `268435456` | Most media the API downloads for one YouTube or LinkedIn post, in bytes |
 | `WORKER_POLL_INTERVAL_MS` | `15000` | Scheduler tick cadence |
-| `WORKER_BATCH_SIZE` | `5` | Posts claimed per tick |
+| `WORKER_BATCH_SIZE` | `5` | Most posts processed per tick, each claimed when its turn starts |
 
 ## Authentication
 
@@ -203,14 +220,14 @@ without it, or with one shorter than 32 characters. Every route except
 `/health`, `/ready`, the sign-in routes and the OAuth callback (which is
 authenticated by its signed `state`) then needs an
 `Authorization: Bearer <credential>` header, where the credential is either
-the admin token itself (for scripts and the MCP server) or a dashboard
-session token. In mock mode without an `ADMIN_TOKEN`, the API is open and
+the admin token itself (for scripts and the MCP server), a team member's
+access token (see "Team and approvals") or a dashboard session token. In mock mode without an `ADMIN_TOKEN`, the API is open and
 listens on localhost only.
 
 The dashboard shows a sign-in screen when the API requires a token. The admin
-token you enter is sent once to `POST /auth/session` and exchanged for a
-signed session token that expires after `SESSION_TTL_HOURS`; the admin token
-itself is never stored. The session is kept in the tab's `sessionStorage`,
+or access token you enter is sent once to `POST /auth/session` and exchanged
+for a signed session token that expires after `SESSION_TTL_HOURS`; the token
+you entered is never stored in the browser. The session is kept in the tab's `sessionStorage`,
 so the browser forgets it when the tab closes, and **Sign out** in the
 header also revokes it on the API. When a session expires mid-edit, the
 sign-in screen covers the page without discarding unsaved work.
@@ -239,7 +256,7 @@ clients are unit-tested without network access.
 
 | Platform | Publishing | Media | Analytics | Notes |
 | --- | --- | --- | --- | --- |
-| Facebook | Page feed (`/{page-id}/feed`) | image *or* video, up to 10 | Post insights + like/comment counts | Long-lived tokens are exchanged, not refreshed. [Meta apps](https://developers.facebook.com/docs/) |
+| Facebook | Page feed, `/photos` or `/videos` | up to 10 images *or* 1 video | Post insights + like/comment counts (videos: counts only) | Publishing uses a Page access token; older connections are paused until reconnected. Long-lived tokens are exchanged, not refreshed. [Meta apps](https://developers.facebook.com/docs/) |
 | Instagram | Media container + `media_publish` | image/video, up to 10, required | Media insights + counts | Requires media — the API has no text-only post. Needs a Business/Creator account |
 | LinkedIn | `ugcPosts` share | up to 9 images *or* 1 video | Social actions (likes/comments) | Refreshable member tokens. [LinkedIn apps](https://www.linkedin.com/developers/) |
 | WhatsApp | Cloud API text message | — | — | Messages opted-in `WHATSAPP_RECIPIENTS`; the [Cloud API](https://developers.facebook.com/docs/whatsapp/cloud-api) has no broadcast post |
@@ -248,10 +265,39 @@ clients are unit-tested without network access.
 | Strava | `POST /api/v3/activities` | — | — | Strava has no feed post type, so a post becomes an activity |
 | Snapchat, Substack | Not supported | — | — | No public API for publishing organic content; both raise `UnsupportedOperation` |
 
-The Facebook feed post and LinkedIn share currently publish text (Facebook
-attaches a single media URL as a link); asset uploads through `/photos` and
-LinkedIn's `registerUpload` flow are not implemented, so attaching media to a
-LinkedIn post is rejected rather than silently dropped.
+#### Upgrading existing Facebook connections
+
+Apply database migrations before deploying the updated API. Existing Facebook
+connections with stored tokens are conservatively marked `requiresReconnect`;
+other providers are not marked. The dashboard warns on every page before
+publishing, including media. An admin must use **Setup → Reconnect Facebook**
+to authorize a managed Page and store its Page access token. Set
+`FACEBOOK_PAGE_ID` to select a particular managed Page. If its ID differs from
+the old user identity, the new ready Page takes precedence; old account rows
+and publish history are retained. Historical attempts pinned to the old
+identity stay blocked rather than silently publishing as a different account.
+Reconnect or token refresh does not migrate historical account ownership.
+The reconnect requirement only blocks publishing; historical analytics may
+still use the stored credentials for their original account.
+
+Facebook and LinkedIn posts carry native media. Facebook fetches each file
+from its URL: one image goes to `/photos`, several are uploaded unpublished
+and attached to one feed post, and a video goes to `/videos`. LinkedIn does
+not fetch URLs, so the API downloads each file and uploads it through
+`registerUpload` before creating the share. Facebook connection resolves the
+selected Page and stores its Page access token for subsequent Page API calls.
+LinkedIn requests synchronous image uploads and checks asynchronous video
+processing under one four-minute deadline spanning downloads, registration,
+uploads and response bodies for all attachments. The current single-request
+video upload path is limited to files smaller than 200 MB; larger files need
+LinkedIn's multipart upload flow. If an upload or processing step fails, the
+post is reported as failed for that platform instead of going out without its
+media. Asset registration and processing checks use LinkedIn's versioned REST
+Assets API. The API drains active requests for up to six minutes; Docker gives
+the API and worker seven minutes before its stop grace expires. The API's
+six-minute deadline is a force-exit ceiling, not a guarantee that every
+provider request completed; an interrupted UGC-create attempt remains
+unconfirmed and must be reconciled rather than retried blindly.
 
 ### Connecting an account
 
@@ -307,22 +353,31 @@ response bodies are JSON.
 | `GET /health` | Liveness probe (public) |
 | `GET /ready` | Readiness, including database connectivity (public; 503 when the database is down) |
 | `GET /auth/session` | Whether sign-in is required and whether the presented credential is valid (public) |
-| `POST /auth/session` | Exchange `{ token }` (the `ADMIN_TOKEN`) for `{ token, expiresAt }`, a dashboard session (public, rate limited) |
+| `POST /auth/session` | Exchange `{ token }` (the `ADMIN_TOKEN` or a member's access token) for `{ token, expiresAt }`, a dashboard session (public, rate limited) |
 | `POST /auth/logout` | Revoke the presented session token |
+| `GET /me` | Who is signed in: `{ name, role, approvalRequired }` |
+| `GET /members`, `POST /members`, `POST /members/:id/remove` | List team members, add `{ name, role: "editor" \| "reviewer" }` (returns `{ member, token }`, the token only this once) and remove them (admin only) |
 | `GET /platforms` | Supported platforms, capabilities, media constraints and text limits |
 | `GET /accounts` | Connected accounts (tokens are never returned) |
 | `POST /accounts/:id/disconnect` | Delete an account's stored tokens |
 | `GET /api/oauth/:platform/start` | Start connecting an account: redirects to the platform's consent screen, or returns `{ url }` when asked for JSON; optional `returnTo` dashboard URL |
 | `GET /api/oauth/:platform/callback` | OAuth callback (authenticated by its signed `state`) |
 | `GET /drafts`, `POST /drafts` | List drafts; save `{ text, media, platforms?, platformOverrides? }` as a draft |
-| `POST /drafts/:id` | Edit a draft, scheduled or failed post in place; fields left out keep their values (409 with the post once it is publishing, published or cancelled). A scheduled post must keep at least one platform and fit their text limits |
+| `POST /drafts/:id` | Edit a draft, scheduled or failed post in place; fields left out keep their values (409 with the post once it is publishing, published or cancelled). A post that stays scheduled must keep at least one platform and fit their text limits; an edit that needs fresh approval returns it to draft and may be incomplete. `scheduledFor` moves a scheduled post; on a draft it is only a planned time (`null` removes it) and does not queue anything |
 | `POST /media/validate` | Per-platform compatibility report for a draft's media |
 | `POST /publish` | Publish without saving a post; returns a per-platform `status` |
 | `POST /schedule` | Queue a post for the worker |
+| `POST /schedule/bulk` | Queue every post in `{ csv, dryRun? }`, or none of them: a 400 lists `errors: [{ row, column?, message }]` (see "Scheduling") |
 | `GET /posts`, `GET /posts/:id` | List posts (newest first) and inspect one with its per-platform attempts |
 | `POST /posts/:id/publish` | Publish a saved post now, optionally applying `{ text, media, platforms, platformOverrides }` first; returns `{ post, results }` |
 | `POST /posts/:id/cancel` | Cancel a draft, scheduled or failed post |
+| `POST /posts/:id/submit` | Submit a draft, scheduled or failed post for approval |
+| `POST /posts/:id/review` | `{ decision: "approve" \| "reject", submissionId, submittedAt, note? }`, naming `approval.submissionId` and `approval.at`, so a post that changed meanwhile answers 409 even if resubmitted in the same millisecond (reviewers and the admin) |
+| `GET /posts/:id/events` | The post's history: who created, edited, submitted, reviewed, scheduled, published or cancelled it |
 | `GET /analytics/:platform/:postId` | Metrics for a published post |
+| `GET /analytics/snapshots` | Stored snapshots, oldest first; optional `from`, `to`, `platform`, `postId` (default the last 90 days, at most 366); `includeBaseline=true` also returns each post/platform's latest snapshot before `from` to seed charts |
+| `POST /analytics/snapshots` | Take a snapshot of recently published posts now; Postgres-backed claims coordinate replicas and fence stale writes |
+| `GET /analytics/export.csv` | The same snapshots as a CSV file |
 
 `platformOverrides` replaces the text for individual platforms, for example
 `{ "text": "Full announcement…", "platformOverrides": { "linkedin": { "text": "Longer LinkedIn version…" } } }`.
@@ -406,10 +461,11 @@ Posts carry typed attachments: `media: [{ url, kind: "image" | "video", altText?
 `kind` is inferred from the URL extension when you use the legacy
 `mediaUrls: string[]` field, so existing callers keep working — a URL with an
 unrecognised extension must declare its `kind` explicitly. Only `http(s)`
-URLs are accepted; media is referenced by URL and fetched by the platform,
-so the app never proxies uploads.
+URLs are accepted. Media is referenced by URL: most platforms fetch it
+themselves, while for YouTube and LinkedIn the API downloads the file and
+uploads it (up to `MEDIA_MAX_DOWNLOAD_BYTES`). There is no media library.
 
-Every adapter declares `mediaConstraints` (`maxAttachments`,
+Every adapter declares `mediaConstraints` (`maxAttachments`, `maxVideos`,
 `allowsMixedKinds`, `requiresMedia`, `requiresKind`) next to its
 capabilities, and `publish()` rejects incompatible media before contacting a
 platform — for example an image sent to TikTok, ten attachments on LinkedIn,
@@ -430,9 +486,30 @@ publish it straight away, or cancel it. Without `DATABASE_URL` the API keeps
 posts in memory, where nothing scheduled is ever published, and the dashboard
 says so.
 
+The **Calendar** shows the same posts by week or month in your local time
+zone. Drag a scheduled post to another day to move it in the queue — it keeps
+its time of day — or select it to pick an exact time. Dropping a *draft* on a
+day only gives it a planned time: it is not published until you schedule it.
+
+**Import from CSV**, at the bottom of the calendar, schedules many posts at
+once. The file is checked first, every problem is listed with its line and
+column, and nothing is queued unless every row is valid:
+
+```csv
+text,platforms,scheduled_for,media_urls,text_linkedin
+"Launch day, finally!",linkedin|facebook,2027-03-01T09:00:00+01:00,https://cdn.example.com/launch.jpg,A longer LinkedIn version
+```
+
+`text`, `platforms` and `scheduled_for` are required; `scheduled_for` needs a
+UTC offset or `Z`. Separate several platforms or media URLs with `|`, and add
+a `text_<platform>` column to replace the text on one platform. The `text`
+column may be empty when each selected platform has an override or media.
+A file holds up to 200 posts. When approvals are on, the posts are created as drafts
+awaiting approval, with `scheduled_for` as their planned time.
+
 | Route | Purpose |
 | --- | --- |
-| `POST /schedule` | Queue `{ text, media, platforms, platformOverrides?, scheduledFor }`, or `{ id, platforms, scheduledFor }` for a saved draft, scheduled or failed post — text, media or overrides left out keep their saved values |
+| `POST /schedule` | Queue `{ text, media, platforms, platformOverrides?, scheduledFor }`, or `{ id, scheduledFor }` for a saved draft, scheduled or failed post — fields left out keep their saved values |
 | `GET /posts?status=scheduled` | List posts, optionally filtered by status |
 | `GET /posts/:id` | A post with its per-platform publish attempts and last error |
 | `POST /posts/:id/publish` | Publish a draft, scheduled or failed post now instead of waiting (409 once it is publishing, published or cancelled) |
@@ -464,6 +541,56 @@ failed post with `POST /schedule` gives it a fresh set of attempts.
 
 Errors stored on a post or an attempt are passed through `redactSecrets`, so
 tokens never reach the database or the API response.
+
+## Team and approvals
+
+The holder of `ADMIN_TOKEN` is the admin and adds people on the **Team**
+page, which needs an `ADMIN_TOKEN` even in mock mode. Each member gets an
+access token, shown once and stored only as a hash; they sign in with it.
+Removing a member ends their access immediately.
+
+| | Admin | Editor | Reviewer |
+| --- | --- | --- | --- |
+| Read posts, calendar and analytics | ✓ | ✓ | ✓ |
+| Write, submit, schedule and publish | ✓ | ✓ | — |
+| Approve or ask for changes | ✓ | — | ✓ |
+| Manage the team, connect and disconnect accounts | ✓ | — | — |
+
+Approvals are on for everyone, the admin included, as soon as there is a
+member (or with `REQUIRE_APPROVAL=true`). A post then goes from draft to
+**Submit for approval**, to approved, to scheduled or published; the API
+refuses anything unapproved with a 403. That includes `POST /publish` and
+scheduling a post that was never saved, and so the MCP `publish_post` and
+`schedule_post` tools. Without members, nothing changes.
+
+- Changing an approved post's text, media or platforms withdraws the approval,
+  and takes the post out of the queue if it was scheduled. Changing only its
+  time does not.
+- The admin may approve any post, their own included.
+- Posts already in the queue when approvals are switched on still publish at
+  their time; rescheduling one needs approval first. **Submit for approval**
+  on the Posts page keeps it queued while it is reviewed, and asking for changes
+  takes it out of the queue. Giving it a new time before it is approved makes it
+  a draft planned for that time.
+- A post's **History** records people's actions. What the worker did is in the
+  post's per-platform results. New history entries retain the member's immutable
+  ID alongside their name, even after removal; older entries have only the name.
+
+## Analytics history
+
+Every `ANALYTICS_SNAPSHOT_HOURS`, and on **Take snapshot now**, the API reads
+the metrics of posts published in the last 30 days and stores them. The
+**Analytics** page charts the totals per platform and exports the snapshots as
+CSV. History starts with the first snapshot; earlier numbers are not filled
+in. A metric a platform doesn't report is left empty, and in mock mode every
+number is zero.
+
+The tracking window starts at each successful platform attempt's completion,
+not the planned schedule. Captures use that attempt's connected account; a
+disconnected account is skipped rather than using a replacement's credentials.
+Failed captures wait the same interval before another automatic attempt (manual
+captures have a one-minute retry interval). Charts carry forward the latest
+snapshot from before the selected range, without inventing earlier metrics.
 
 ## MCP
 

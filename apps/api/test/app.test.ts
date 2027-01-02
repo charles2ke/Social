@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { PostDraft } from "@social/core";
+import { adapters, type PostDraft } from "@social/core";
 import { type AccountRepository, createMemoryAccountRepository } from "../src/accounts.js";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
@@ -29,6 +29,24 @@ async function setup(options: { env?: Record<string, string>; posts?: PostReposi
 }
 
 describe("concurrent post validation", () => {
+  it("schedules a saved draft using its current platforms when they are omitted", async () => {
+    const app = await setup();
+    try {
+      const created = await app.inject({ method: "POST", url: "/drafts", headers: auth, payload: { text: "Planned", platforms: ["linkedin"] } });
+      const { id } = created.json();
+      await app.inject({ method: "POST", url: `/drafts/${id}`, headers: auth, payload: { platforms: ["facebook"] } });
+      const response = await app.inject({ method: "POST", url: "/schedule", headers: auth, payload: { id, scheduledFor: new Date(Date.now() + 60_000).toISOString() } });
+      expect(response.statusCode).toBe(201);
+      expect(response.json()).toMatchObject({ status: "scheduled", platforms: ["facebook"] });
+      const empty = await app.inject({ method: "POST", url: "/schedule", headers: auth, payload: { id, platforms: [], scheduledFor: new Date(Date.now() + 60_000).toISOString() } });
+      expect(empty.statusCode).toBe(400);
+      const missing = await app.inject({ method: "POST", url: "/schedule", headers: auth, payload: { text: "New", scheduledFor: new Date(Date.now() + 60_000).toISOString() } });
+      expect(missing.statusCode).toBe(400);
+    } finally {
+      await app.close();
+    }
+  });
+
   it.each(["update", "schedule", "publish"] as const)("validates the latest state at %s and returns 400", async (operation) => {
     const repository = createMemoryPostRepository();
     const post = await repository.create({ text: "short", platforms: ["linkedin"] });
@@ -188,6 +206,35 @@ describe("per-platform text", () => {
 });
 
 describe("accounts", () => {
+  it("stores the Facebook Page token from OAuth without exposing it in the callback response", async () => {
+    const accounts = createMemoryAccountRepository();
+    const exchange = vi.spyOn(adapters.facebook, "exchangeCode").mockResolvedValue({ accessToken: "user-token" });
+    const profile = vi.spyOn(adapters.facebook, "getProfile").mockResolvedValue({
+      id: "page-1",
+      name: "Test Page",
+      accessToken: "page-token",
+    });
+    const app = await setup({ accounts, env: { MOCK_MODE: "true", ADMIN_TOKEN: adminToken } });
+    try {
+      const { url } = (await app.inject({ url: "/api/oauth/facebook/start", headers: { ...auth, accept: "application/json" } })).json();
+      const callback = await app.inject({ url });
+      expect(callback.statusCode).toBe(200);
+      expect(callback.json()).toMatchObject({ platform: "facebook", externalId: "page-1" });
+      expect(callback.body).not.toContain("page-token");
+      expect(callback.body).not.toContain("user-token");
+      expect(exchange).toHaveBeenCalledWith("mock-authorization-code");
+      expect(profile).toHaveBeenCalledWith({ accessToken: "user-token" });
+      expect((await accounts.readToken(callback.json().id))?.token).toMatchObject({
+        accessToken: "page-token",
+        externalId: "page-1",
+      });
+    } finally {
+      exchange.mockRestore();
+      profile.mockRestore();
+      await app.close();
+    }
+  });
+
   it("connects through OAuth, returns to the dashboard, and disconnects", async () => {
     const app = await setup();
     const start = await app.inject({ url: `/api/oauth/linkedin/start?returnTo=${encodeURIComponent(`${dashboard}/setup`)}`, headers: { ...auth, accept: "application/json" } });

@@ -9,6 +9,7 @@ describe("account repository", () => {
     const repository = createMemoryAccountRepository();
     const account = await repository.connect("linkedin", profile, { accessToken: "at" });
     expect(await repository.findByPlatform("linkedin")).toEqual(account);
+    expect(account.requiresReconnect).toBe(false);
     expect((await repository.readToken(account.id))?.token.externalId).toBe("acct-1");
     expect(await repository.list()).toHaveLength(1);
   });

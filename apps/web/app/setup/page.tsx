@@ -6,7 +6,7 @@ import { platformMeta, platforms } from "../platforms";
 import { ApiError, callApi, errorMessage } from "../posts";
 import { Snippet } from "../components/snippet";
 
-type ConnectedAccount = { id: string; platform: string; name: string; tokenExpiresAt?: string };
+type ConnectedAccount = { id: string; platform: string; name: string; requiresReconnect: boolean; tokenExpiresAt?: string };
 type ApiState = "checking" | "online" | "offline";
 type Notice = { message: string; tone: "success" | "error" };
 
@@ -113,6 +113,9 @@ export default function Setup() {
   };
 
   const connected = new Map(accounts.map((account) => [account.platform, account]));
+  const facebookAccounts = accounts.filter((account) => account.platform === "facebook");
+  const facebook = facebookAccounts.find((account) => !account.requiresReconnect) ?? facebookAccounts[0];
+  if (facebook) connected.set("facebook", facebook);
 
   return (
     <main className="space-y-6">
@@ -205,14 +208,28 @@ export default function Setup() {
                   </span>
                   <div className="min-w-0">
                     <h3 className="font-semibold">{platform.label}</h3>
-                    <p className="text-xs text-ink-muted">
-                      {account ? `Connected as ${account.name}` : platform.unsupported ? "Publishing unsupported" : "Not connected"}
+                    <p className={`text-xs ${account?.requiresReconnect ? "text-amber-600" : "text-ink-muted"}`}>
+                      {account?.requiresReconnect
+                        ? "Reconnect required before publishing"
+                        : account
+                          ? `Connected as ${account.name}`
+                          : platform.unsupported
+                            ? "Publishing unsupported"
+                            : "Not connected"}
                     </p>
                   </div>
-                  {account ? <CheckIcon width={18} height={18} className="ml-auto text-emerald-500" /> : null}
+                  {account?.requiresReconnect ? (
+                    <AlertIcon width={18} height={18} className="ml-auto text-amber-600" />
+                  ) : account ? (
+                    <CheckIcon width={18} height={18} className="ml-auto text-emerald-500" />
+                  ) : null}
                 </div>
 
-                <p className="text-sm text-ink-muted">{platform.unsupported ?? platform.summary}</p>
+                <p className="text-sm text-ink-muted">
+                  {account?.requiresReconnect
+                    ? "This older Facebook connection may have stored a personal user token. Reconnect to save a Page access token; publishing, including media, is paused until then."
+                    : platform.unsupported ?? platform.summary}
+                </p>
 
                 {platform.env.length > 0 && (
                   <ul className="flex flex-wrap gap-1.5">

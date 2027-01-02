@@ -49,6 +49,23 @@ describe("runWorkerTick", () => {
     expect(publish).not.toHaveBeenCalled();
   });
 
+  it("stops claiming further posts after shutdown while leaving the current post to finish", async () => {
+    const first = await scheduledPost({ platforms: ["LINKEDIN"], scheduledFor: new Date(Date.now() - 2_000) });
+    const second = await scheduledPost({ platforms: ["LINKEDIN"] });
+    const shutdown = new AbortController();
+    const publish = vi.fn(async () => {
+      shutdown.abort();
+      return published();
+    });
+
+    const result = await runWorkerTick({ prisma, publish, signal: shutdown.signal });
+
+    expect(result).toMatchObject({ claimed: 1, published: 1 });
+    expect(publish).toHaveBeenCalledOnce();
+    expect((await prisma.post.findUniqueOrThrow({ where: { id: first.id } })).status).toBe("PUBLISHED");
+    expect((await prisma.post.findUniqueOrThrow({ where: { id: second.id } })).status).toBe("SCHEDULED");
+  });
+
   it("requeues the post and records the failure when a platform rejects it", async () => {
     const post = await scheduledPost({ platforms: ["LINKEDIN"] });
     const publish = vi.fn(async () => {
@@ -63,6 +80,28 @@ describe("runWorkerTick", () => {
     expect(requeued.lastError).toContain("LinkedIn rejected the share");
     const [attempt] = await prisma.platformPublishAttempt.findMany({ where: { postId: post.id } });
     expect(attempt?.status).toBe("FAILED");
+  });
+
+  it("claims each queued post only when ready to publish it", async () => {
+    const first = await scheduledPost({ platforms: ["LINKEDIN"], scheduledFor: new Date(Date.now() - 2_000) });
+    const second = await scheduledPost({ platforms: ["LINKEDIN"] });
+    const publish = vi.fn(async (_platform: string, draft: { id?: string }) => {
+      if (draft.id === first.id) {
+        expect(await prisma.post.findUniqueOrThrow({ where: { id: second.id } })).toMatchObject({ status: "SCHEDULED", claimToken: null });
+        vi.setSystemTime(Date.now() + 10 * 60_000);
+        throw new Error("processing timed out");
+      }
+      const current = await prisma.post.findUniqueOrThrow({ where: { id: second.id } });
+      expect(current.claimExpiresAt!.getTime()).toBeGreaterThan(Date.now());
+      return published();
+    });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      expect(await runWorkerTick({ prisma, publish })).toMatchObject({ claimed: 2, published: 1, failed: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(publish).toHaveBeenCalledTimes(2);
   });
 
   it("never re-publishes a platform that already succeeded", async () => {

@@ -62,4 +62,26 @@ describe("Postgres account repository", () => {
     });
     expect((await accounts.readToken(account.id))?.token.accessToken).toBe("newer");
   });
+
+  it("clears the reconnect requirement when a Facebook Page is reconnected", async () => {
+    const accounts = await createPrismaAccountRepository({ prisma });
+    const account = await accounts.connect("facebook", profile, { accessToken: "old-user-token" });
+    await prisma.account.update({ where: { id: account.id }, data: { requiresReconnect: true } });
+
+    expect(await accounts.findByPlatform("facebook")).toMatchObject({ requiresReconnect: true });
+
+    const reconnected = await accounts.connect("facebook", profile, { accessToken: "new-page-token" });
+    expect(reconnected).toMatchObject({ id: account.id, requiresReconnect: false });
+    expect((await accounts.readToken(account.id))?.token.accessToken).toBe("new-page-token");
+  });
+
+  it("uses the reconnected Page rather than the older Facebook user without deleting history", async () => {
+    const accounts = await createPrismaAccountRepository({ prisma });
+    const legacy = await accounts.connect("facebook", { id: "old-user", name: "User" }, { accessToken: "user-token" });
+    await prisma.account.update({ where: { id: legacy.id }, data: { requiresReconnect: true } });
+    const page = await accounts.connect("facebook", { id: "page-1", name: "Page" }, { accessToken: "page-token" });
+
+    expect(await accounts.findByPlatform("facebook")).toMatchObject({ id: page.id, requiresReconnect: false });
+    expect(await prisma.account.findUnique({ where: { id: legacy.id } })).not.toBeNull();
+  });
 });

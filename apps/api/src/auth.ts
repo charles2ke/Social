@@ -20,19 +20,25 @@ export function presentedCredential(header: string | undefined): string | undefi
 export type Session = { token: string; expiresAt: Date };
 
 export type Sessions = {
-  issue(now?: number): Session;
+  /** Issues an admin session, or a member's when `memberId` is given. */
+  issue(now?: number, memberId?: string): Session;
   /** The session's expiry when `token` is a valid, unexpired and unrevoked session token. */
   verify(token: string, now?: number): Date | undefined;
+  /** Who a valid session belongs to, decided in one read so that it cannot expire halfway. */
+  holder(token: string, now?: number): { role: "admin" } | { role: "member"; memberId: string } | undefined;
   revoke(token: string, now?: number): void;
 };
 
 const PREFIX = "s2";
+const MEMBER_PREFIX = "m2";
 
 /**
  * Short-lived dashboard sessions, so a browser holds a token that expires on
  * its own rather than the admin token itself. A session is
  * `s2.<issuedAt>.<expiry>.<nonce>.<hmac>`, signed with a key derived from ADMIN_TOKEN:
- * rotating ADMIN_TOKEN ends every session. Signing out revokes one session in
+ * rotating ADMIN_TOKEN ends every session. A team member's session starts with
+ * `m2.<memberId>` instead of `s2`, and the signature covers it, so it can never
+ * pass as an admin session. Signing out revokes one session in
  * this process (sessions are otherwise stateless, so a revocation is not seen
  * by other API instances).
  */
@@ -43,25 +49,31 @@ export function createSessions(adminToken: string, ttlMs: number): Sessions {
 
   const parse = (token: string, now: number) => {
     const parts = token.split(".");
-    if (parts.length !== 5 || parts[0] !== PREFIX) return undefined;
+    const memberId = parts[0] === MEMBER_PREFIX ? parts.splice(1, 1)[0] : undefined;
+    if (parts.length !== 5 || (parts[0] !== PREFIX && !memberId)) return undefined;
     const [, issued, expiry, nonce, signature] = parts as [string, string, string, string, string];
-    if (!secretsMatch(signature, sign(`${PREFIX}.${issued}.${expiry}.${nonce}`))) return undefined;
+    if (!secretsMatch(signature, sign(token.slice(0, token.lastIndexOf("."))))) return undefined;
     const issuedAt = Number(issued);
     const originalExpiry = Number(expiry);
     if (!Number.isSafeInteger(issuedAt) || !Number.isSafeInteger(originalExpiry) || issuedAt > now || originalExpiry <= issuedAt) return undefined;
     const expiresAt = Math.min(originalExpiry, issuedAt + ttlMs);
     if (expiresAt <= now) return undefined;
-    return revoked.has(nonce) ? undefined : { nonce, expiresAt };
+    return revoked.has(nonce) ? undefined : { nonce, expiresAt, memberId };
   };
 
   return {
-    issue(now = Date.now()) {
-      const payload = `${PREFIX}.${now}.${now + ttlMs}.${randomBytes(16).toString("base64url")}`;
+    issue(now = Date.now(), memberId) {
+      const payload = `${memberId ? `${MEMBER_PREFIX}.${memberId}` : PREFIX}.${now}.${now + ttlMs}.${randomBytes(16).toString("base64url")}`;
       return { token: `${payload}.${sign(payload)}`, expiresAt: new Date(now + ttlMs) };
     },
     verify(token, now = Date.now()) {
       const session = parse(token, now);
       return session ? new Date(session.expiresAt) : undefined;
+    },
+    holder(token, now = Date.now()) {
+      const session = parse(token, now);
+      if (!session) return undefined;
+      return session.memberId ? { role: "member", memberId: session.memberId } : { role: "admin" };
     },
     revoke(token, now = Date.now()) {
       const session = parse(token, now);

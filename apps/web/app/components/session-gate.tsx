@@ -87,7 +87,7 @@ export function useSession(): Session {
   return { state, signOut, contentShown };
 }
 
-/** Exchanges the admin token for a session; the admin token itself is never stored. */
+/** Exchanges the admin token or a member's access token for a session; the token itself is never stored. */
 function SignInForm({ ended }: { ended: boolean }) {
   const [token, setToken] = useState("");
   const [error, setError] = useState<string | undefined>(undefined);
@@ -111,7 +111,7 @@ function SignInForm({ ended }: { ended: boolean }) {
       }
       setError(
         response.status === 401
-          ? "That admin token is not right."
+          ? "That token is not right."
           : response.status === 429
             ? "Too many sign-in attempts. Wait a minute and try again."
             : typeof body?.error === "string"
@@ -134,11 +134,11 @@ function SignInForm({ ended }: { ended: boolean }) {
         <p className="mt-1 text-sm text-ink-muted">
           {ended
             ? "Your session ended. Sign in again to carry on — anything you had not saved is still here."
-            : "This dashboard's API is protected. Enter the ADMIN_TOKEN configured on the API to start a session in this browser tab."}
+            : "This dashboard's API is protected. Enter the ADMIN_TOKEN configured on the API, or the access token your admin gave you, to start a session in this browser tab."}
         </p>
       </div>
       <label className="block text-sm font-medium">
-        Admin token
+        Admin or access token
         <input
           type="password"
           value={token}

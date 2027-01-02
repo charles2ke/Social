@@ -35,6 +35,9 @@ export default defineConfig({
         DATABASE_URL: "",
         ADMIN_TOKEN: adminToken,
         OAUTH_STATE_SECRET: "",
+        // The suite signs in and calls the API more than a person would, all from one address.
+        SESSION_RATE_LIMIT: "100",
+        API_RATE_LIMIT: "3000",
       },
       reuseExistingServer,
       timeout: 120_000,

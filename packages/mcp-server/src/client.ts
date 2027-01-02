@@ -37,7 +37,7 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
   if (base.username || base.password) throw new Error("SOCIAL_API_URL must not contain credentials — set SOCIAL_API_TOKEN instead");
   const root = base.href.endsWith("/") ? base.href : `${base.href}/`;
   const doFetch = options.fetch ?? fetch;
-  const timeoutMs = options.timeoutMs ?? 300_000;
+  const timeoutMs = options.timeoutMs ?? 900_000;
 
   return {
     async request(method, path, body) {

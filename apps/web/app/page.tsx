@@ -11,19 +11,23 @@ import {
   callApi,
   errorMessage,
   isEditable,
+  toLocalInputValue,
+  type Approval,
   type PostStatus,
   type PublishNowResponse,
   type PublishResult,
   type StoredPost,
 } from "./posts";
+import { ApprovalBadge } from "./components/approval";
 import { StatusBadge } from "./components/post-status";
 import { StorageNotice, useStorageMode } from "./components/storage-notice";
+import { useViewer } from "./components/viewer";
 
 type Compatibility = { platform: string; compatible: boolean; reason?: string };
 type PlatformInfo = { id: string; textConstraints?: TextConstraints };
 /** `postsLink` appends a link to the Posts page, where the saved post can be found. */
 type Status = { message: string; tone: "info" | "warning" | "error" | "success"; postsLink?: boolean };
-type Action = "loading" | "saving" | "publishing" | "scheduling";
+type Action = "loading" | "saving" | "submitting" | "publishing" | "scheduling";
 
 const defaultPlatforms = ["instagram"];
 
@@ -33,11 +37,16 @@ const editingHints: Partial<Record<PostStatus, string>> = {
   failed: "Editing a failed post — publishing again skips the platforms that already succeeded.",
 };
 
-/** `datetime-local` needs a local `YYYY-MM-DDTHH:mm` value, not the UTC string `toISOString()` returns. */
-function toLocalInputValue(date: Date): string {
-  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
-  return local.toISOString().slice(0, 16);
-}
+type Content = Pick<StoredPost, "text" | "media" | "platforms" | "platformOverrides">;
+
+/** Content in a comparable form, to tell whether an approved post still says what was approved. */
+const contentKey = ({ text, media, platforms, platformOverrides }: Content) =>
+  JSON.stringify([
+    text,
+    media.map(({ url, kind, altText }) => [url, kind, altText ?? ""]),
+    [...platforms].sort(),
+    Object.entries(platformOverrides ?? {}).map(([platform, override]) => [platform, override.text]).sort(),
+  ]);
 
 const describeUsage = ({ part, used, limit }: TextUsage) =>
   `${part === "post" ? "" : `${part} `}${used.toLocaleString()}/${limit.toLocaleString()}`;
@@ -63,8 +72,9 @@ function PostParam({ onChange }: { onChange: (id: string | null) => void }) {
 export default function Dashboard() {
   const router = useRouter();
   const storage = useStorageMode();
+  const { viewer, refresh: refreshViewer } = useViewer();
   /** The stored post being edited; unset while composing a new one. */
-  const [post, setPost] = useState<{ id: string; status: PostStatus } | undefined>(undefined);
+  const [post, setPost] = useState<{ id: string; status: PostStatus; scheduledFor?: string; approval?: Approval; storedKey: string } | undefined>(undefined);
   // Tracks the post id synchronously, so the composer's own URL updates are not mistaken for navigation.
   const currentId = useRef<string | undefined>(undefined);
   const session = useRef(0);
@@ -129,7 +139,7 @@ export default function Dashboard() {
   const track = useCallback(
     (stored: StoredPost | undefined) => {
       currentId.current = stored?.id;
-      setPost(stored ? { id: stored.id, status: stored.status } : undefined);
+      setPost(stored ? { id: stored.id, status: stored.status, scheduledFor: stored.scheduledFor, approval: stored.approval, storedKey: contentKey(stored) } : undefined);
       router.replace(stored ? `/?post=${encodeURIComponent(stored.id)}` : "/", { scroll: false });
     },
     [router],
@@ -157,10 +167,10 @@ export default function Dashboard() {
           ),
         );
         setSelected(stored.platforms.filter((platform) => publishablePlatformIds.includes(platform)));
-        const scheduled = stored.status === "scheduled" && stored.scheduledFor ? new Date(stored.scheduledFor) : undefined;
+        const scheduled = (stored.status === "scheduled" || stored.status === "draft") && stored.scheduledFor ? new Date(stored.scheduledFor) : undefined;
         setLater(Boolean(scheduled)); setScheduledFor(scheduled ? toLocalInputValue(scheduled) : "");
         if (isEditable(stored.status)) {
-          setPost({ id: stored.id, status: stored.status }); setStatus(undefined);
+          setPost({ id: stored.id, status: stored.status, scheduledFor: stored.scheduledFor, approval: stored.approval, storedKey: contentKey(stored) }); setStatus(undefined);
           return;
         }
         // A published, cancelled or in-flight post cannot change, so its content starts a new post instead.
@@ -197,19 +207,38 @@ export default function Dashboard() {
       setStatus({ message: `${error.message}, so your edits are kept here as a new post.`, tone: "error", postsLink: true });
       return;
     }
+    // Approval may have been switched on since this page loaded.
+    if (error instanceof ApiError && error.status === 403) void refreshViewer();
     setStatus({ message: errorMessage(error), tone: "error" });
+  };
+
+  /** Saves the content without queueing it; "Schedule for later" becomes a draft's planned time. */
+  const store = async (content: Content, activeSession: number): Promise<StoredPost> => {
+    const date = later && scheduledFor ? new Date(scheduledFor) : undefined;
+    const planned = date && !Number.isNaN(date.getTime()) ? date.toISOString() : undefined;
+    if (!post) {
+      const created = await callApi<StoredPost>("/drafts", { body: content });
+      if (session.current !== activeSession) return created;
+      track(created);
+      return planned ? callApi<StoredPost>(`/drafts/${encodeURIComponent(created.id)}`, { body: { scheduledFor: planned } }) : created;
+    }
+    // A failed post keeps the time it was tried at unless a new one is picked. So does a queued post whose
+    // time was left alone: the input has no seconds, and sending it back would count as rescheduling.
+    const untouched = later && post.status === "scheduled" && post.scheduledFor && scheduledFor === toLocalInputValue(new Date(post.scheduledFor));
+    const time = untouched ? undefined : (planned ?? (post.status === "failed" ? undefined : null));
+    return callApi<StoredPost>(`/drafts/${encodeURIComponent(post.id)}`, { body: { ...content, scheduledFor: time } });
   };
 
   const saveDraft = async () => {
     if (busy) return;
-    if (!text.trim() && media.length === 0) { setStatus({ message: "Write something or attach media before saving", tone: "error" }); return; }
+    if (!text.trim() && media.length === 0 && Object.keys(chosenOverrides(overrides, selected)).length === 0) {
+      setStatus({ message: "Write something, attach media, or customize text for a platform before saving", tone: "error" });
+      return;
+    }
     const activeSession = session.current;
     setBusy("saving"); setResults([]); setStatus({ message: "Saving…", tone: "info" });
     try {
-      const content = { text, media, platforms: selected, platformOverrides: chosenOverrides(overrides, selected) };
-      const saved = post
-        ? await callApi<StoredPost>(`/drafts/${encodeURIComponent(post.id)}`, { body: content })
-        : await callApi<StoredPost>("/drafts", { body: content });
+      const saved = await store(content, activeSession);
       if (session.current !== activeSession) return;
       track(saved);
       setStatus({ message: post ? "Changes saved." : "Draft saved.", tone: "success", postsLink: true });
@@ -221,6 +250,10 @@ export default function Dashboard() {
     event.preventDefault();
     if (busy) return;
     if (selected.length === 0) { setStatus({ message: "Choose at least one platform to publish to", tone: "error" }); return; }
+    if (!text.trim() && media.length === 0 && Object.keys(chosenOverrides(overrides, selected)).length === 0) {
+      setStatus({ message: "Write something, attach media, or customize text for a platform", tone: "error" });
+      return;
+    }
     if (tooLong.length > 0) {
       const names = tooLong.map((platform) => platformMeta(platform).label).join(", ");
       setStatus({ message: `The text is too long for ${names}. Shorten it, or customize the text for ${tooLong.length === 1 ? "that platform" : "those platforms"}.`, tone: "error" });
@@ -235,9 +268,26 @@ export default function Dashboard() {
     }
 
     const activeSession = session.current;
-    setBusy(when ? "scheduling" : "publishing"); setResults([]); setStatus({ message: when ? "Scheduling…" : "Publishing…", tone: "info" });
-    const content = { text, media, platforms: selected, platformOverrides: chosenOverrides(overrides, selected) };
+    const action = needsApproval ? "submitting" : when ? "scheduling" : "publishing";
+    setBusy(action); setResults([]); setStatus({ message: { submitting: "Submitting…", scheduling: "Scheduling…", publishing: "Publishing…" }[action], tone: "info" });
     try {
+      if (needsApproval) {
+        const saved = await store(content, activeSession);
+        if (session.current !== activeSession) return;
+        track(saved);
+        const submitted = saved.approval?.status === "pending" || saved.approval?.status === "approved"
+          ? saved
+          : await callApi<StoredPost>(`/posts/${encodeURIComponent(saved.id)}/submit`, { method: "POST" });
+        if (session.current !== activeSession) return;
+        track(submitted);
+        const message = submitted.approval?.status === "approved"
+          ? "Already approved. It can be scheduled or published."
+          : submitted.status === "scheduled"
+          ? "Submitted for approval. It stays queued for its current time."
+          : "Submitted for approval. Once approved, it can be scheduled or published.";
+        setStatus({ message, tone: "success", postsLink: true });
+        return;
+      }
       if (when) {
         const scheduled = await callApi<StoredPost>("/schedule", {
           body: { ...content, scheduledFor: when.toISOString(), ...(post ? { id: post.id } : {}) },
@@ -252,7 +302,7 @@ export default function Dashboard() {
         return;
       }
       // Publishing goes through a stored post, so it shows up in Posts and a failed platform can be retried.
-      let target = post;
+      let target: { id: string } | undefined = post;
       if (!target) {
         const created = await callApi<StoredPost>("/drafts", { body: content });
         if (session.current !== activeSession) return;
@@ -277,6 +327,10 @@ export default function Dashboard() {
     finally { if (session.current === activeSession) setBusy(undefined); }
   };
 
+  const content: Content = { text, media, platforms: selected, platformOverrides: chosenOverrides(overrides, selected) };
+  const unchanged = post?.storedKey === contentKey(content);
+  const needsApproval = viewer.approvalRequired && !(post?.approval?.status === "approved" && unchanged);
+
   const effectiveText = (platform: string) => (overrides[platform]?.trim() ? overrides[platform] : text);
   // Platforms without a known limit (or before /platforms answers) get no counter.
   const usages = selected
@@ -285,7 +339,22 @@ export default function Dashboard() {
   const tooLong = usages.filter(({ usage }) => isOverLimit(usage)).map(({ platform }) => platform);
 
   const primaryLabel =
-    busy === "scheduling" ? "Scheduling…" : busy === "publishing" ? "Publishing…" : later ? (post?.status === "scheduled" ? "Update schedule" : "Schedule post") : "Publish now";
+    busy === "submitting" ? "Submitting…" : needsApproval && busy !== "publishing" && busy !== "scheduling" ? "Submit for approval" : busy === "scheduling" ? "Scheduling…" : busy === "publishing" ? "Publishing…" : later ? (post?.status === "scheduled" ? "Update schedule" : "Schedule post") : "Publish now";
+
+  if (viewer.resolved && viewer.role === "reviewer") {
+    return (
+      <main className="card space-y-2">
+        <h1 className="text-2xl font-bold tracking-tight">Nothing to write here</h1>
+        <p className="text-sm text-ink-muted">
+          You are signed in as a reviewer, so you approve posts rather than write them.{" "}
+          <Link href="/posts" className="font-medium text-brand underline-offset-2 hover:underline">
+            Review posts
+          </Link>
+          .
+        </p>
+      </main>
+    );
+  }
 
   return (
     <main className="space-y-6">
@@ -312,7 +381,12 @@ export default function Dashboard() {
       {post ? (
         <section className="card flex flex-wrap items-center gap-3 py-3" aria-label="Editing a saved post">
           <StatusBadge status={post.status} />
-          <p className="text-sm text-ink-muted">{editingHints[post.status]}</p>
+          <ApprovalBadge approval={post.approval} />
+          <p className="text-sm text-ink-muted">
+            {editingHints[post.status]}
+            {post.approval?.status === "rejected" && post.approval.note ? ` ${post.approval.by}: “${post.approval.note}”` : ""}
+            {viewer.approvalRequired && post.approval && post.approval.status !== "rejected" ? " Changing its content means it has to be approved again." : ""}
+          </p>
           <button type="button" onClick={startNew} className="btn-ghost ml-auto px-3 py-1.5 text-xs" disabled={Boolean(busy)}>
             <PlusIcon width={14} height={14} /> New post
           </button>
@@ -330,7 +404,6 @@ export default function Dashboard() {
             value={text}
             onChange={(event) => setText(event.target.value)}
             placeholder="Share an update…"
-            required
             className="field min-h-40 resize-y leading-relaxed"
           />
           {usages.length > 0 ? (
